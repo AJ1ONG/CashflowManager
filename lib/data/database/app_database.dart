@@ -9,7 +9,7 @@ class AppDatabase {
 
   factory AppDatabase.inMemory() => AppDatabase._(sqlite3.openInMemory());
 
-  static const schemaVersion = 2;
+  static const schemaVersion = 4;
 
   // ponytail: synchronous access is enough for Phase 3; move database work to
   // an isolate if real-world profiling shows UI jank.
@@ -60,7 +60,12 @@ class AppDatabase {
   }
 }
 
-const _migrations = [_version1Schema, _version2Schema];
+const _migrations = [
+  _version1Schema,
+  _version2Schema,
+  _version3Schema,
+  _version4Schema,
+];
 
 const _version1Schema = [
   '''
@@ -163,5 +168,58 @@ const _version2Schema = [
   '''
     CREATE INDEX cash_flow_event_revisions_event_id
     ON cash_flow_event_revisions (event_id, revision_id)
+  ''',
+];
+
+const _version3Schema = [
+  '''
+    CREATE TABLE investments_v3 (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      principal_minor INTEGER NOT NULL CHECK (principal_minor > 0),
+      investment_date TEXT NOT NULL,
+      expected_return_minor INTEGER CHECK (expected_return_minor >= 0),
+      expected_return_date TEXT,
+      CHECK (
+        (expected_return_minor IS NULL AND expected_return_date IS NULL) OR
+        (expected_return_minor IS NOT NULL AND expected_return_date IS NOT NULL)
+      )
+    ) STRICT
+  ''',
+  '''
+    INSERT INTO investments_v3 (
+      id, name, principal_minor, investment_date,
+      expected_return_minor, expected_return_date
+    )
+    SELECT id, name, principal_minor, investment_date,
+           expected_return_minor, expected_return_date
+    FROM investments
+  ''',
+  'DROP TABLE investments',
+  'ALTER TABLE investments_v3 RENAME TO investments',
+];
+
+const _version4Schema = [
+  '''
+    CREATE TABLE cash_postings (
+      event_id TEXT PRIMARY KEY NOT NULL,
+      account_id TEXT NOT NULL,
+      amount_minor INTEGER NOT NULL,
+      FOREIGN KEY (event_id) REFERENCES cash_flow_events (id) ON DELETE CASCADE,
+      FOREIGN KEY (account_id) REFERENCES accounts (id)
+    ) STRICT
+  ''',
+  '''
+    INSERT INTO cash_postings (event_id, account_id, amount_minor)
+    SELECT event.id, account.id, event.actual_amount_minor
+    FROM cash_flow_events AS event
+    JOIN accounts AS account ON account.id = 'cash'
+    WHERE event.actual_amount_minor IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM cash_flow_event_revisions AS revision
+        WHERE revision.event_id = event.id
+          AND revision.action = 'balance_adjusted'
+      )
   ''',
 ];

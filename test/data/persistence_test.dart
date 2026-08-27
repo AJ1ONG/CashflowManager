@@ -23,6 +23,7 @@ void main() {
       tables,
       containsAll(<String>{
         'accounts',
+        'cash_postings',
         'cash_flow_rules',
         'cash_flow_events',
         'cash_flow_event_revisions',
@@ -49,10 +50,39 @@ void main() {
           balance_minor INTEGER NOT NULL
         ) STRICT
       ''')
+      ..execute('''
+        CREATE TABLE cash_flow_events (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          effective_date TEXT NOT NULL,
+          expected_amount_minor INTEGER NOT NULL,
+          confirmed_amount_minor INTEGER,
+          actual_amount_minor INTEGER
+        ) STRICT
+      ''')
+      ..execute('''
+        CREATE TABLE investments (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          principal_minor INTEGER NOT NULL CHECK (principal_minor > 0),
+          investment_date TEXT NOT NULL,
+          expected_return_minor INTEGER NOT NULL
+            CHECK (expected_return_minor >= 0),
+          expected_return_date TEXT NOT NULL
+        ) STRICT
+      ''')
       ..execute('INSERT INTO accounts VALUES (?, ?, ?)', [
         'cash',
         'Cash',
         123400,
+      ])
+      ..execute('INSERT INTO investments VALUES (?, ?, ?, ?, ?, ?)', [
+        'deposit',
+        'Deposit',
+        100000,
+        '2026-08-19T00:00:00.000Z',
+        105000,
+        '2026-09-19T00:00:00.000Z',
       ])
       ..execute('PRAGMA user_version = 1');
     oldDatabase.close();
@@ -60,13 +90,95 @@ void main() {
     final upgraded = AppDatabase.open(path);
     addTearDown(upgraded.close);
 
-    expect(upgraded.userVersion, 2);
+    expect(upgraded.userVersion, AppDatabase.schemaVersion);
     expect(CashflowRepository(upgraded).totalCash, const Money(123400));
+    expect(
+      CashflowRepository(upgraded).investments.single.expectedReturn,
+      const Money(105000),
+    );
     expect(
       upgraded.connection.select(
         "SELECT name FROM sqlite_master WHERE name = 'cash_flow_event_revisions'",
       ),
       isNotEmpty,
+    );
+  });
+
+  test('version 3 migration marks balance adjustments without reapplying', () {
+    final directory = Directory.systemTemp.createTempSync('cashflow-v3-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final path = '${directory.path}/cashflow.sqlite';
+    final oldDatabase = sqlite3.open(path)
+      ..execute('''
+        CREATE TABLE accounts (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          balance_minor INTEGER NOT NULL
+        ) STRICT
+      ''')
+      ..execute('''
+        CREATE TABLE cash_flow_events (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          effective_date TEXT NOT NULL,
+          expected_amount_minor INTEGER NOT NULL,
+          confirmed_amount_minor INTEGER,
+          actual_amount_minor INTEGER
+        ) STRICT
+      ''')
+      ..execute('''
+        CREATE TABLE cash_flow_event_revisions (
+          revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id TEXT NOT NULL,
+          changed_at TEXT NOT NULL,
+          action TEXT NOT NULL,
+          name TEXT NOT NULL,
+          effective_date TEXT NOT NULL,
+          expected_amount_minor INTEGER NOT NULL,
+          confirmed_amount_minor INTEGER,
+          actual_amount_minor INTEGER
+        ) STRICT
+      ''')
+      ..execute('INSERT INTO accounts VALUES (?, ?, ?)', [
+        'cash',
+        'Cash',
+        4800000,
+      ])
+      ..execute('INSERT INTO cash_flow_events VALUES (?, ?, ?, ?, ?, ?)', [
+        'adjustment',
+        'Balance adjustment',
+        '2026-08-19T00:00:00.000Z',
+        -200000,
+        null,
+        -200000,
+      ])
+      ..execute(
+        'INSERT INTO cash_flow_event_revisions '
+        '(event_id, changed_at, action, name, effective_date, '
+        'expected_amount_minor, confirmed_amount_minor, actual_amount_minor) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          'adjustment',
+          '2026-08-19T01:00:00.000Z',
+          'balance_adjusted',
+          'Balance adjustment',
+          '2026-08-19T00:00:00.000Z',
+          -200000,
+          null,
+          -200000,
+        ],
+      )
+      ..execute('PRAGMA user_version = 3');
+    oldDatabase.close();
+
+    final upgraded = AppDatabase.open(path);
+    addTearDown(upgraded.close);
+    final repository = CashflowRepository(upgraded);
+
+    expect(repository.totalCash, const Money(4800000));
+    expect(
+      repository.cashPostingForEvent('adjustment')!.amount,
+      const Money(-200000),
     );
   });
 
@@ -242,5 +354,54 @@ void main() {
       CashflowRepository(reopenedDatabase).totalCash,
       const Money(5000000),
     );
+  });
+
+  test('cash postings persist the amount applied for an event', () {
+    final database = AppDatabase.inMemory();
+    addTearDown(database.close);
+    final repository = CashflowRepository(database)
+      ..saveAccount(id: 'cash', name: 'Cash', balance: const Money(5000000));
+    repository.saveEvent(
+      CashFlowEvent(
+        id: 'card-payment',
+        name: 'Card payment',
+        effectiveDate: DateTime.utc(2026, 9, 5),
+        expectedAmount: const Money(-800000),
+        actualAmount: const Money(-810000),
+      ),
+    );
+
+    repository.saveCashPosting(
+      eventId: 'card-payment',
+      accountId: 'cash',
+      amount: const Money(-810000),
+    );
+
+    expect(repository.cashPostingForEvent('card-payment'), (
+      accountId: 'cash',
+      amount: const Money(-810000),
+    ));
+    repository.deleteCashPosting('card-payment');
+    expect(repository.cashPostingForEvent('card-payment'), isNull);
+  });
+
+  test('repository round-trips an investment without a return plan', () {
+    final database = AppDatabase.inMemory();
+    addTearDown(database.close);
+    final repository = CashflowRepository(database);
+
+    repository.saveInvestment(
+      Investment(
+        id: 'long-term',
+        name: 'Long-term holding',
+        principal: const Money(1000000),
+        investmentDate: DateTime.utc(2026, 8, 19),
+      ),
+    );
+
+    final saved = repository.investments.single;
+    expect(saved.hasReturnPlan, isFalse);
+    expect(saved.expectedReturn, isNull);
+    expect(saved.expectedReturnDate, isNull);
   });
 }

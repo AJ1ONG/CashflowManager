@@ -1,6 +1,9 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../application/cashflow_service.dart';
+import '../domain/engines.dart';
 import '../domain/models.dart';
 
 class CashflowApp extends StatelessWidget {
@@ -171,14 +174,15 @@ class _DashboardPage extends StatelessWidget {
       through: through,
       deployment: service.currentCash,
     );
-    final upcoming = service.events
+    final forecastEvents = service.events
         .where(
           (event) =>
               !event.effectiveDate.isBefore(today) &&
+              !event.effectiveDate.isAfter(through) &&
               event.status != CashFlowStatus.settled,
         )
-        .take(6)
         .toList(growable: false);
+    final upcoming = forecastEvents.take(6).toList(growable: false);
 
     return _PageFrame(
       child: ListView(
@@ -225,10 +229,42 @@ class _DashboardPage extends StatelessWidget {
             },
           ),
           const SizedBox(height: 24),
+          Text('预计现金余额走势', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _ReturnRequirementSummary(
+                    from: today,
+                    requirements: analysis.requiredReturnSchedule,
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    height: 240,
+                    child: _CashBalanceChart(
+                      forecast: analysis.forecast,
+                      from: today,
+                      through: through,
+                      returnSchedule: analysis.requiredReturnSchedule,
+                      events: forecastEvents,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _CashChangeLegend(events: forecastEvents),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
           _SectionTitle(
             title: '资金回流节点',
             count: analysis.requiredReturnSchedule.length,
           ),
+          const SizedBox(height: 4),
+          const Text('“回流”指把已投入的资金转回可用现金，以便按时支付后续现金事件；这里只提示期限和金额，不会自动记成收入。'),
           const SizedBox(height: 8),
           Card(
             child: analysis.requiredReturnSchedule.isEmpty
@@ -243,11 +279,18 @@ class _DashboardPage extends StatelessWidget {
                           leading: const Icon(Icons.flag_outlined),
                           title: Text(_formatDate(item.date)),
                           subtitle: Text(
-                            '本次需回流 ${item.incrementalReturn.format()}',
+                            '该节点新增需转回 ${item.incrementalReturn.format()}',
                           ),
-                          trailing: Text(
-                            item.cumulativeReturn.format(),
-                            style: Theme.of(context).textTheme.titleMedium,
+                          trailing: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              const Text('截至该日累计'),
+                              Text(
+                                item.cumulativeReturn.format(),
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                            ],
                           ),
                         ),
                     ],
@@ -280,14 +323,24 @@ class _DashboardPage extends StatelessWidget {
                     ],
                   ),
           ),
-          if (service.reminders.isNotEmpty) ...[
+          if (service.reminders.any(
+            (reminder) => !reminder.dueDate.isAfter(today),
+          )) ...[
             const SizedBox(height: 24),
-            _SectionTitle(title: '待处理提醒', count: service.reminders.length),
+            _SectionTitle(
+              title: '到期与逾期提醒',
+              count: service.reminders
+                  .where((reminder) => !reminder.dueDate.isAfter(today))
+                  .length,
+            ),
             const SizedBox(height: 8),
             Card(
               child: Column(
                 children: [
-                  for (final reminder in service.reminders.take(6))
+                  for (final reminder
+                      in service.reminders
+                          .where((reminder) => !reminder.dueDate.isAfter(today))
+                          .take(6))
                     ListTile(
                       leading: const Icon(Icons.notifications_none),
                       title: Text(reminder.title),
@@ -303,7 +356,11 @@ class _DashboardPage extends StatelessWidget {
   }
 }
 
-class _TimelinePage extends StatelessWidget {
+enum _TimelineRange { oneMonth, threeMonths, sixMonths, oneYear, all }
+
+enum _TimelineStatus { all, open, settled }
+
+class _TimelinePage extends StatefulWidget {
   const _TimelinePage({
     required this.service,
     required this.today,
@@ -315,17 +372,108 @@ class _TimelinePage extends StatelessWidget {
   final VoidCallback onChanged;
 
   @override
+  State<_TimelinePage> createState() => _TimelinePageState();
+}
+
+class _TimelinePageState extends State<_TimelinePage> {
+  var _range = _TimelineRange.oneMonth;
+  var _status = _TimelineStatus.all;
+
+  @override
   Widget build(BuildContext context) {
-    final events = service.events;
+    final allEvents = widget.service.events;
+    final from = _timelineFrom(widget.today, _range);
+    final through = _timelineThrough(widget.today, _range);
+    final eventsInRange = _range == _TimelineRange.all
+        ? allEvents
+        : allEvents
+              .where(
+                (event) =>
+                    (event.status != CashFlowStatus.settled &&
+                        event.effectiveDate.isBefore(widget.today)) ||
+                    (!event.effectiveDate.isBefore(from) &&
+                        !event.effectiveDate.isAfter(through)),
+              )
+              .toList(growable: false);
+    final events = eventsInRange
+        .where(
+          (event) => switch (_status) {
+            _TimelineStatus.all => true,
+            _TimelineStatus.open => event.status != CashFlowStatus.settled,
+            _TimelineStatus.settled => event.status == CashFlowStatus.settled,
+          },
+        )
+        .toList(growable: false);
     return _PageFrame(
       child: Column(
         children: [
           _PageHeader(
             title: '现金事件',
-            subtitle: '预估 → 已确认 → 已结算，所有金额变化都会保留历史。',
+            subtitle: '预估 → 已确认 → 已结算，每次变化及后续修正都会保留历史。',
             actionLabel: '添加事件',
             actionIcon: Icons.add,
             onAction: () => _addEvent(context),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: Card(
+              child: ListTile(
+                leading: Icon(Icons.info_outline),
+                title: Text('确认与结算有什么区别？'),
+                subtitle: Text(
+                  '确认：金额已经确定，但资金还没有实际收付。结算：资金已经实际到账或扣款，并同步增减当前现金。已结算事件不会删除，仍可查询、编辑和查看历史。',
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: Wrap(
+              spacing: 20,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('日期范围'),
+                    const SizedBox(width: 12),
+                    DropdownButton<_TimelineRange>(
+                      key: const ValueKey('timeline-range'),
+                      value: _range,
+                      items: [
+                        for (final range in _TimelineRange.values)
+                          DropdownMenuItem(
+                            value: range,
+                            child: Text(_timelineRangeText(range)),
+                          ),
+                      ],
+                      onChanged: (value) => setState(() => _range = value!),
+                    ),
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('状态'),
+                    const SizedBox(width: 12),
+                    DropdownButton<_TimelineStatus>(
+                      key: const ValueKey('timeline-status'),
+                      value: _status,
+                      items: [
+                        for (final status in _TimelineStatus.values)
+                          DropdownMenuItem(
+                            value: status,
+                            child: Text(_timelineStatusText(status)),
+                          ),
+                      ],
+                      onChanged: (value) => setState(() => _status = value!),
+                    ),
+                  ],
+                ),
+                Text('${events.length} 项'),
+              ],
+            ),
           ),
           Expanded(
             child: events.isEmpty
@@ -346,8 +494,15 @@ class _TimelinePage extends StatelessWidget {
                           _changeAmount(context, events[index], settle: true),
                       onHistory: () => _showEventHistory(
                         context,
-                        service.revisionsForEvent(events[index].id),
+                        widget.service.revisionsForEvent(events[index].id),
                       ),
+                      onEdit: () => _editEvent(context, events[index]),
+                      onPost: () => _postSettlement(context, events[index]),
+                      onRevert: () => _revertStatus(context, events[index]),
+                      isPosted: widget.service.isEventPosted(events[index].id),
+                      isDue:
+                          events[index].status != CashFlowStatus.settled &&
+                          !events[index].effectiveDate.isAfter(widget.today),
                     ),
                   ),
           ),
@@ -357,10 +512,10 @@ class _TimelinePage extends StatelessWidget {
   }
 
   Future<void> _addEvent(BuildContext context) async {
-    final draft = await _showEventDialog(context, today);
+    final draft = await _showEventDialog(context, widget.today);
     if (draft == null || !context.mounted) return;
     _runAction(context, () {
-      service.createEvent(
+      widget.service.createEvent(
         CashFlowEvent(
           id: _newId('event'),
           name: draft.name,
@@ -368,7 +523,25 @@ class _TimelinePage extends StatelessWidget {
           expectedAmount: draft.amount,
         ),
       );
-      onChanged();
+      widget.onChanged();
+    });
+  }
+
+  Future<void> _editEvent(BuildContext context, CashFlowEvent event) async {
+    final draft = await _showEventDialog(
+      context,
+      event.effectiveDate,
+      initial: event,
+    );
+    if (draft == null || !context.mounted) return;
+    _runAction(context, () {
+      widget.service.editEvent(
+        event.id,
+        name: draft.name,
+        effectiveDate: draft.date,
+        amount: draft.amount,
+      );
+      widget.onChanged();
     });
   }
 
@@ -386,11 +559,73 @@ class _TimelinePage extends StatelessWidget {
     if (amount == null || !context.mounted) return;
     _runAction(context, () {
       if (settle) {
-        service.settleEvent(event.id, amount);
+        widget.service.settleEvent(event.id, amount);
       } else {
-        service.confirmEvent(event.id, amount);
+        widget.service.confirmEvent(event.id, amount);
       }
-      onChanged();
+      widget.onChanged();
+    });
+  }
+
+  Future<void> _revertStatus(BuildContext context, CashFlowEvent event) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('更正事件状态'),
+        content: Text(
+          event.status == CashFlowStatus.settled
+              ? '将“${event.name}”退回已确认状态。原结算记录仍保留在历史中。'
+              : '将“${event.name}”退回预估状态。原确认记录仍保留在历史中。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-revert-status'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认更正'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    _runAction(context, () {
+      widget.service.revertEventStatus(event.id);
+      widget.onChanged();
+    });
+  }
+
+  Future<void> _postSettlement(
+    BuildContext context,
+    CashFlowEvent event,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('计入当前现金？'),
+        content: Text(
+          '这是一条旧版本中尚未同步余额的已结算事件。'
+          '将 ${event.actualAmount!.format()} 计入当前现金，且只会计入一次。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-post-cash'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认计入'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    _runAction(context, () {
+      widget.service.postSettledEvent(event.id);
+      widget.onChanged();
     });
   }
 }
@@ -401,12 +636,22 @@ class _EventCard extends StatelessWidget {
     required this.onConfirm,
     required this.onSettle,
     required this.onHistory,
+    required this.onEdit,
+    required this.onPost,
+    required this.onRevert,
+    required this.isPosted,
+    required this.isDue,
   });
 
   final CashFlowEvent event;
   final VoidCallback onConfirm;
   final VoidCallback onSettle;
   final VoidCallback onHistory;
+  final VoidCallback onEdit;
+  final VoidCallback onPost;
+  final VoidCallback onRevert;
+  final bool isPosted;
+  final bool isDue;
 
   @override
   Widget build(BuildContext context) {
@@ -427,6 +672,16 @@ class _EventCard extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(_formatDate(event.effectiveDate)),
+        if (isDue) ...[
+          const SizedBox(height: 4),
+          Text(
+            '到期待处理',
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.error,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
         const SizedBox(height: 4),
         Text(
           [
@@ -458,11 +713,31 @@ class _EventCard extends StatelessWidget {
             onPressed: onSettle,
             child: const Text('结算'),
           ),
+        if (event.status == CashFlowStatus.settled && !isPosted)
+          FilledButton.tonalIcon(
+            key: ValueKey('post-cash-${event.id}'),
+            onPressed: onPost,
+            icon: const Icon(Icons.account_balance_wallet_outlined),
+            label: const Text('计入当前现金'),
+          ),
+        IconButton(
+          key: ValueKey('edit-event-${event.id}'),
+          tooltip: event.status == CashFlowStatus.settled ? '编辑已结算事件' : '编辑事件',
+          onPressed: onEdit,
+          icon: const Icon(Icons.edit_outlined),
+        ),
         IconButton(
           tooltip: '历史记录',
           onPressed: onHistory,
           icon: const Icon(Icons.history),
         ),
+        if (event.status != CashFlowStatus.estimated)
+          IconButton(
+            key: ValueKey('revert-${event.id}'),
+            tooltip: '更正状态',
+            onPressed: onRevert,
+            icon: const Icon(Icons.undo),
+          ),
       ],
     );
 
@@ -511,7 +786,7 @@ class _InvestmentsPage extends StatelessWidget {
         children: [
           _PageHeader(
             title: '投资回流',
-            subtitle: '投资到期不会自动结算，需要手动确认到账、部分到账或延期。',
+            subtitle: '可长期持有或设置回流计划；到期不会自动结算。',
             actionLabel: '新增投资',
             actionIcon: Icons.add,
             onAction: () => _addInvestment(context),
@@ -521,7 +796,7 @@ class _InvestmentsPage extends StatelessWidget {
                 ? const _EmptyState(
                     icon: Icons.savings_outlined,
                     title: '还没有投资记录',
-                    message: '新增投资后会生成本金支出和预期回流事件。',
+                    message: '新增投资会记录本金支出，回流计划可以稍后设置。',
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -529,7 +804,7 @@ class _InvestmentsPage extends StatelessWidget {
                     gridDelegate:
                         const SliverGridDelegateWithMaxCrossAxisExtent(
                           maxCrossAxisExtent: 520,
-                          mainAxisExtent: 230,
+                          mainAxisExtent: 250,
                           mainAxisSpacing: 12,
                           crossAxisSpacing: 12,
                         ),
@@ -542,8 +817,7 @@ class _InvestmentsPage extends StatelessWidget {
                           .firstOrNull;
                       return _InvestmentCard(
                         investment: investment,
-                        returnStatus:
-                            returnEvent?.status ?? CashFlowStatus.estimated,
+                        returnStatus: returnEvent?.status,
                         onUpdate: () => _updateInvestment(context, investment),
                         onRecord: () => _recordReturn(context, investment),
                       );
@@ -577,7 +851,7 @@ class _InvestmentsPage extends StatelessWidget {
     BuildContext context,
     Investment investment,
   ) async {
-    final draft = await _showInvestmentUpdateDialog(context, investment);
+    final draft = await _showInvestmentUpdateDialog(context, investment, today);
     if (draft == null || !context.mounted) return;
     _runAction(context, () {
       service.updateInvestmentReturn(
@@ -593,13 +867,14 @@ class _InvestmentsPage extends StatelessWidget {
     BuildContext context,
     Investment investment,
   ) async {
+    if (!investment.hasReturnPlan) return;
     final draft = await _showInvestmentReturnDialog(context, investment);
     if (draft == null || !context.mounted) return;
     _runAction(context, () {
       service.recordInvestmentReturn(
         investmentId: investment.id,
         received: draft.received,
-        remainingDate: draft.received == investment.expectedReturn
+        remainingDate: draft.received == investment.expectedReturn!
             ? null
             : draft.remainingDate,
       );
@@ -617,7 +892,7 @@ class _InvestmentCard extends StatelessWidget {
   });
 
   final Investment investment;
-  final CashFlowStatus returnStatus;
+  final CashFlowStatus? returnStatus;
   final VoidCallback onUpdate;
   final VoidCallback onRecord;
 
@@ -637,23 +912,37 @@ class _InvestmentCard extends StatelessWidget {
                     style: Theme.of(context).textTheme.titleLarge,
                   ),
                 ),
-                _StatusChip(status: returnStatus),
+                if (returnStatus == null)
+                  const Chip(label: Text('未安排回流'))
+                else
+                  _StatusChip(status: returnStatus!),
               ],
             ),
             const SizedBox(height: 18),
             _LabelValue(label: '投入本金', value: investment.principal.format()),
             const SizedBox(height: 8),
-            _LabelValue(
-              label: '预期回流',
-              value: investment.expectedReturn.format(),
-            ),
-            const SizedBox(height: 8),
-            _LabelValue(
-              label: '回流日期',
-              value: _formatDate(investment.expectedReturnDate),
-            ),
+            if (investment.hasReturnPlan) ...[
+              _LabelValue(
+                label: '预期回流',
+                value: investment.expectedReturn!.format(),
+              ),
+              const SizedBox(height: 8),
+              _LabelValue(
+                label: '回流日期',
+                value: _formatDate(investment.expectedReturnDate!),
+              ),
+            ] else
+              const Text('长期持有，不计入未来现金流预测。'),
             const Spacer(),
-            if (returnStatus != CashFlowStatus.settled)
+            if (returnStatus == null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: FilledButton.tonal(
+                  onPressed: onUpdate,
+                  child: const Text('设置回流计划'),
+                ),
+              )
+            else if (returnStatus != CashFlowStatus.settled)
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
@@ -714,7 +1003,7 @@ class _SettingsPage extends StatelessWidget {
                           style: Theme.of(context).textTheme.headlineMedium,
                         ),
                         const SizedBox(height: 6),
-                        const Text('更新余额时，差额会记录为已结算的余额校准事件。'),
+                        const Text('事件结算会自动增减当前现金；手动更新余额时，差额会记录为已结算的余额校准事件。'),
                       ],
                     ),
                   ),
@@ -751,7 +1040,18 @@ class _SettingsPage extends StatelessWidget {
                         subtitle: Text(
                           '${_frequencyText(income.frequency)} · ${_formatDate(income.startDate)}',
                         ),
-                        trailing: Text(income.expectedAmount.format()),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(income.expectedAmount.format()),
+                            IconButton(
+                              key: ValueKey('edit-income-${income.id}'),
+                              tooltip: '编辑周期收入',
+                              onPressed: () => _editIncome(context, income),
+                              icon: const Icon(Icons.edit_outlined),
+                            ),
+                          ],
+                        ),
                       ),
                   Align(
                     alignment: Alignment.centerRight,
@@ -777,7 +1077,7 @@ class _SettingsPage extends StatelessWidget {
                   if (service.creditCards.isEmpty)
                     const Padding(
                       padding: EdgeInsets.only(bottom: 12),
-                      child: Text('尚未设置信用卡账单。'),
+                      child: Text('尚未设置信用卡。'),
                     )
                   else
                     for (final card in service.creditCards)
@@ -786,16 +1086,55 @@ class _SettingsPage extends StatelessWidget {
                         leading: const Icon(Icons.credit_card),
                         title: Text(card.name),
                         subtitle: Text(
-                          '账单日 ${card.statementDay} · 还款日 ${card.paymentDay}',
+                          '账单日 ${card.statementDay} · 还款日 ${card.paymentDay}'
+                          ' · 未来默认预估 ${card.defaultExpectedBill.format()}',
                         ),
-                        trailing: Text(card.defaultExpectedBill.format()),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              key: ValueKey('schedule-card-${card.id}'),
+                              tooltip: '安排下一期账单',
+                              onPressed: () =>
+                                  _scheduleCreditCard(context, card),
+                              icon: const Icon(Icons.event_repeat),
+                            ),
+                            IconButton(
+                              key: ValueKey('edit-card-${card.id}'),
+                              tooltip: '编辑信用卡设置（仅影响未来预估）',
+                              onPressed: () => _editCreditCard(context, card),
+                              icon: const Icon(Icons.edit_outlined),
+                            ),
+                            IconButton(
+                              key: ValueKey('correct-card-${card.id}'),
+                              tooltip:
+                                  service.latestSettledCreditCardPayment(
+                                        card.id,
+                                      ) ==
+                                      null
+                                  ? '暂无已结算账单可修正'
+                                  : '修正最近已结算账单',
+                              onPressed:
+                                  service.latestSettledCreditCardPayment(
+                                        card.id,
+                                      ) ==
+                                      null
+                                  ? null
+                                  : () => _correctCreditCardPayment(
+                                      context,
+                                      card,
+                                    ),
+                              icon: const Icon(Icons.price_change_outlined),
+                            ),
+                          ],
+                        ),
                       ),
                   Align(
                     alignment: Alignment.centerRight,
                     child: OutlinedButton.icon(
-                      onPressed: () => _addCreditCardStatement(context),
+                      onPressed: () => _addCreditCard(context),
                       icon: const Icon(Icons.add),
-                      label: const Text('安排信用卡账单'),
+                      label: const Text('添加信用卡'),
                     ),
                   ),
                 ],
@@ -851,11 +1190,33 @@ class _SettingsPage extends StatelessWidget {
     });
   }
 
-  Future<void> _addCreditCardStatement(BuildContext context) async {
+  Future<void> _editIncome(BuildContext context, IncomeSource income) async {
+    final draft = await _showIncomeDialog(context, today, initial: income);
+    if (draft == null || !context.mounted) return;
+    _runAction(context, () {
+      service.updateIncome(
+        IncomeSource(
+          id: income.id,
+          name: draft.name,
+          expectedAmount: draft.amount,
+          startDate: draft.startDate,
+          frequency: draft.frequency,
+          mode: income.mode,
+          taxProfileId: income.taxProfileId,
+          socialInsuranceProfileId: income.socialInsuranceProfileId,
+        ),
+        from: today,
+        through: today.add(const Duration(days: 366)),
+      );
+      onChanged();
+    });
+  }
+
+  Future<void> _addCreditCard(BuildContext context) async {
     final draft = await _showCreditCardDialog(context, today);
     if (draft == null || !context.mounted) return;
     _runAction(context, () {
-      service.scheduleCreditCardStatement(
+      service.addCreditCard(
         CreditCard(
           id: _newId('card'),
           name: draft.name,
@@ -863,8 +1224,52 @@ class _SettingsPage extends StatelessWidget {
           paymentDay: draft.paymentDay,
           defaultExpectedBill: draft.expectedBill,
         ),
-        draft.statementDate,
+        from: today,
       );
+      onChanged();
+    });
+  }
+
+  Future<void> _editCreditCard(BuildContext context, CreditCard card) async {
+    final draft = await _showCreditCardDialog(context, today, initial: card);
+    if (draft == null || !context.mounted) return;
+    _runAction(context, () {
+      service.updateCreditCard(
+        CreditCard(
+          id: card.id,
+          name: draft.name,
+          statementDay: draft.statementDay,
+          paymentDay: draft.paymentDay,
+          defaultExpectedBill: draft.expectedBill,
+        ),
+        from: today,
+      );
+      onChanged();
+    });
+  }
+
+  Future<void> _correctCreditCardPayment(
+    BuildContext context,
+    CreditCard card,
+  ) async {
+    final event = service.latestSettledCreditCardPayment(card.id);
+    if (event == null) return;
+    final amount = await _showMoneyDialog(
+      context,
+      title: '修正最近已结算账单',
+      initial: -event.actualAmount!,
+      allowNegative: false,
+    );
+    if (amount == null || !context.mounted) return;
+    _runAction(context, () {
+      service.correctSettledCreditCardPayment(event.id, amount);
+      onChanged();
+    });
+  }
+
+  void _scheduleCreditCard(BuildContext context, CreditCard card) {
+    _runAction(context, () {
+      service.scheduleCreditCardStatement(card, card.nextStatementDate(today));
       onChanged();
     });
   }
@@ -969,6 +1374,519 @@ class _MetricCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class _CashBalanceChart extends StatefulWidget {
+  const _CashBalanceChart({
+    required this.forecast,
+    required this.from,
+    required this.through,
+    required this.returnSchedule,
+    required this.events,
+  });
+
+  final CashFlowForecast forecast;
+  final DateTime from;
+  final DateTime through;
+  final List<LiquidityRequirement> returnSchedule;
+  final List<CashFlowEvent> events;
+
+  @override
+  State<_CashBalanceChart> createState() => _CashBalanceChartState();
+}
+
+class _CashBalanceChartState extends State<_CashBalanceChart> {
+  int? _selectedIndex;
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = _selectedIndex == null
+        ? null
+        : widget.forecast.points[_selectedIndex!];
+    final nextRequirement = selected == null
+        ? null
+        : _nextRequirement(widget.returnSchedule, selected.date);
+    final selectedEvents = selected == null
+        ? const <CashFlowEvent>[]
+        : widget.events
+              .where((event) => dateOnly(event.effectiveDate) == selected.date)
+              .toList(growable: false);
+    return Semantics(
+      label: selected == null
+          ? '${_formatDate(widget.from)} 至 ${_formatDate(widget.through)}预计现金余额，'
+                '最低 ${widget.forecast.minimumBalance.format()}'
+          : '${_formatDate(selected.date)}预计余额${selected.balance.format()}'
+                '${selectedEvents.isEmpty ? '' : '，现金变化：${selectedEvents.map((event) => event.name).join('、')}'}'
+                '${nextRequirement == null ? '，之后无需回流' : '，${_returnDeadlineText(selected.date, nextRequirement)}'}',
+      liveRegion: selected != null,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final size = constraints.biggest;
+          final selectedX = _selectedIndex == null
+              ? 0.0
+              : _chartXForIndex(
+                  _selectedIndex!,
+                  widget.forecast.points.length,
+                  size,
+                );
+          return MouseRegion(
+            cursor: SystemMouseCursors.precise,
+            onHover: (event) => _selectAt(event.localPosition, size),
+            onExit: (_) => setState(() => _selectedIndex = null),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (details) => _selectAt(details.localPosition, size),
+              onPanStart: (details) => _selectAt(details.localPosition, size),
+              onPanUpdate: (details) => _selectAt(details.localPosition, size),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: CustomPaint(
+                      key: const ValueKey('cash-balance-chart'),
+                      painter: _CashBalanceChartPainter(
+                        forecast: widget.forecast,
+                        colorScheme: Theme.of(context).colorScheme,
+                        selectedIndex: _selectedIndex,
+                        returnSchedule: widget.returnSchedule,
+                        events: widget.events,
+                      ),
+                    ),
+                  ),
+                  if (selected != null)
+                    Positioned(
+                      key: const ValueKey('cash-chart-tooltip'),
+                      left: (selectedX - 110).clamp(
+                        0,
+                        math.max(0, size.width - 220),
+                      ),
+                      top: 4,
+                      child: IgnorePointer(
+                        child: SizedBox(
+                          width: 220,
+                          child: Card(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainer,
+                            elevation: 3,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 7,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _formatDate(selected.date),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall,
+                                  ),
+                                  Text(
+                                    selected.balance.format(),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelLarge,
+                                  ),
+                                  if (selectedEvents.isNotEmpty) ...[
+                                    const Divider(height: 10),
+                                    for (final event in selectedEvents.take(3))
+                                      Text(
+                                        '${event.name}  ${event.effectiveAmount.format()}',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall,
+                                      ),
+                                    if (selectedEvents.length > 3)
+                                      Text(
+                                        '另有 ${selectedEvents.length - 3} 项现金事件',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall,
+                                      ),
+                                  ],
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    nextRequirement == null
+                                        ? '此后无资金回流要求'
+                                        : _returnDeadlineText(
+                                            selected.date,
+                                            nextRequirement,
+                                          ),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall,
+                                  ),
+                                  if (nextRequirement != null)
+                                    Text(
+                                      '截至节点累计 ${nextRequirement.cumulativeReturn.format()}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _selectAt(Offset position, Size size) {
+    if (widget.forecast.points.isEmpty || size.isEmpty) return;
+    final index = _chartIndexAt(
+      position.dx,
+      widget.forecast.points.length,
+      size,
+    );
+    if (index != _selectedIndex) setState(() => _selectedIndex = index);
+  }
+}
+
+class _CashBalanceChartPainter extends CustomPainter {
+  const _CashBalanceChartPainter({
+    required this.forecast,
+    required this.colorScheme,
+    required this.selectedIndex,
+    required this.returnSchedule,
+    required this.events,
+  });
+
+  final CashFlowForecast forecast;
+  final ColorScheme colorScheme;
+  final int? selectedIndex;
+  final List<LiquidityRequirement> returnSchedule;
+  final List<CashFlowEvent> events;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (forecast.points.isEmpty || size.isEmpty) return;
+    final plot = _chartPlot(size);
+    final balances = forecast.points
+        .map((point) => point.balance.minorUnits)
+        .toList(growable: false);
+    var minimum = balances.reduce(math.min);
+    var maximum = balances.reduce(math.max);
+    minimum = math.min(minimum, 0);
+    maximum = math.max(maximum, 0);
+    if (minimum == maximum) {
+      minimum -= 100;
+      maximum += 100;
+    }
+    final span = maximum - minimum;
+    final pointCount = forecast.points.length;
+
+    double xFor(int index) => _chartXForIndex(index, pointCount, size);
+    double yFor(int amount) =>
+        plot.bottom - plot.height * (amount - minimum) / span;
+
+    final firstDate = forecast.points.first.date;
+    final lastDate = forecast.points.last.date;
+    for (final requirement in returnSchedule.where(
+      (item) => !item.date.isBefore(firstDate) && !item.date.isAfter(lastDate),
+    )) {
+      final index = math.max(
+        0,
+        math.min(pointCount - 1, requirement.date.difference(firstDate).inDays),
+      );
+      final x = xFor(index);
+      final markerPaint = Paint()
+        ..color = colorScheme.tertiary
+        ..strokeWidth = 1.5;
+      canvas.drawLine(Offset(x, plot.top), Offset(x, plot.bottom), markerPaint);
+      final marker = Path()
+        ..moveTo(x - 5, plot.top)
+        ..lineTo(x + 5, plot.top)
+        ..lineTo(x, plot.top + 8)
+        ..close();
+      canvas.drawPath(marker, markerPaint..style = PaintingStyle.fill);
+    }
+
+    final gridPaint = Paint()
+      ..color = colorScheme.outlineVariant.withValues(alpha: 0.7)
+      ..strokeWidth = 1;
+    for (var index = 0; index <= 4; index++) {
+      final y = plot.top + plot.height * index / 4;
+      canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), gridPaint);
+      final amount = Money(maximum - (span * index / 4).round());
+      _paintChartText(
+        canvas,
+        _compactMoney(amount),
+        Offset(0, y - 7),
+        colorScheme.onSurfaceVariant,
+        maxWidth: plot.left - 6,
+      );
+    }
+
+    if (minimum < 0 && maximum > 0) {
+      final zeroY = yFor(0);
+      canvas.drawLine(
+        Offset(plot.left, zeroY),
+        Offset(plot.right, zeroY),
+        Paint()
+          ..color = colorScheme.error.withValues(alpha: 0.65)
+          ..strokeWidth = 1.5,
+      );
+    }
+
+    final path = Path();
+    var previousY = yFor(balances.first);
+    path.moveTo(xFor(0), previousY);
+    for (var index = 1; index < pointCount; index++) {
+      final x = xFor(index);
+      final y = yFor(balances[index]);
+      path.lineTo(x, previousY);
+      path.lineTo(x, y);
+      previousY = y;
+    }
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = colorScheme.primary
+        ..strokeWidth = 2.5
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    final eventDeltas = <DateTime, int>{};
+    for (final event in events) {
+      final date = dateOnly(event.effectiveDate);
+      if (date.isBefore(firstDate) || date.isAfter(lastDate)) continue;
+      eventDeltas.update(
+        date,
+        (amount) => amount + event.effectiveAmount.minorUnits,
+        ifAbsent: () => event.effectiveAmount.minorUnits,
+      );
+    }
+    for (final entry in eventDeltas.entries) {
+      final index = entry.key.difference(firstDate).inDays;
+      final color = entry.value >= 0
+          ? Colors.green.shade700
+          : colorScheme.error;
+      canvas.drawCircle(
+        Offset(xFor(index), yFor(balances[index])),
+        5,
+        Paint()..color = color,
+      );
+      canvas.drawCircle(
+        Offset(xFor(index), yFor(balances[index])),
+        7,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5,
+      );
+    }
+
+    final minimumIndex = forecast.points.indexWhere(
+      (point) => point.date == forecast.minimumBalanceDate,
+    );
+    if (minimumIndex >= 0) {
+      canvas.drawCircle(
+        Offset(xFor(minimumIndex), yFor(balances[minimumIndex])),
+        4.5,
+        Paint()..color = colorScheme.error,
+      );
+    }
+
+    final tickIndexes = <int>{
+      0,
+      ((pointCount - 1) / 3).round(),
+      ((pointCount - 1) * 2 / 3).round(),
+      pointCount - 1,
+    };
+    for (final index in tickIndexes) {
+      final x = xFor(index);
+      canvas.drawLine(
+        Offset(x, plot.top),
+        Offset(x, plot.bottom),
+        gridPaint..color = colorScheme.outlineVariant.withValues(alpha: 0.35),
+      );
+      final label = _shortDate(forecast.points[index].date);
+      final painter = _chartTextPainter(label, colorScheme.onSurfaceVariant)
+        ..layout();
+      painter.paint(
+        canvas,
+        Offset(
+          (x - painter.width / 2).clamp(plot.left, plot.right - painter.width),
+          plot.bottom + 8,
+        ),
+      );
+    }
+
+    if (selectedIndex case final index?) {
+      final x = xFor(index);
+      final y = yFor(balances[index]);
+      canvas.drawLine(
+        Offset(x, plot.top),
+        Offset(x, plot.bottom),
+        Paint()
+          ..color = colorScheme.primary.withValues(alpha: 0.75)
+          ..strokeWidth = 1.5,
+      );
+      canvas.drawCircle(Offset(x, y), 5, Paint()..color = colorScheme.primary);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CashBalanceChartPainter oldDelegate) =>
+      oldDelegate.forecast != forecast ||
+      oldDelegate.colorScheme != colorScheme ||
+      oldDelegate.selectedIndex != selectedIndex ||
+      oldDelegate.returnSchedule != returnSchedule ||
+      oldDelegate.events != events;
+}
+
+class _CashChangeLegend extends StatelessWidget {
+  const _CashChangeLegend({required this.events});
+
+  final List<CashFlowEvent> events;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('现金变化节点', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 6),
+        if (events.isEmpty)
+          const Text('未来 90 天没有预估或已确认的现金事件。')
+        else
+          for (final event in events)
+            Padding(
+              key: ValueKey('cash-change-${event.id}'),
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(
+                children: [
+                  Icon(
+                    event.effectiveAmount.minorUnits >= 0
+                        ? Icons.arrow_circle_up_outlined
+                        : Icons.arrow_circle_down_outlined,
+                    size: 18,
+                    color: event.effectiveAmount.minorUnits >= 0
+                        ? Colors.green.shade700
+                        : Theme.of(context).colorScheme.error,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${_formatDate(event.effectiveDate)} · ${event.name} · ${_statusText(event.status)}',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _AmountText(event.effectiveAmount),
+                ],
+              ),
+            ),
+      ],
+    );
+  }
+}
+
+class _ReturnRequirementSummary extends StatelessWidget {
+  const _ReturnRequirementSummary({
+    required this.from,
+    required this.requirements,
+  });
+
+  final DateTime from;
+  final List<LiquidityRequirement> requirements;
+
+  @override
+  Widget build(BuildContext context) {
+    final next = _nextRequirement(requirements, from);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          next == null ? Icons.check_circle_outline : Icons.flag_outlined,
+          size: 20,
+          color: next == null
+              ? Theme.of(context).colorScheme.primary
+              : Theme.of(context).colorScheme.tertiary,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            next == null
+                ? '若将当前现金全部投入，未来 90 天无需安排资金回流。'
+                : '若将当前现金全部投入：${_returnDeadlineText(from, next)}；'
+                      '截至 ${_formatDate(next.date)} 累计需回流 ${next.cumulativeReturn.format()}。',
+            key: const ValueKey('cash-chart-return-summary'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+LiquidityRequirement? _nextRequirement(
+  List<LiquidityRequirement> requirements,
+  DateTime from,
+) {
+  for (final requirement in requirements) {
+    if (!requirement.date.isBefore(dateOnly(from))) return requirement;
+  }
+  return null;
+}
+
+String _returnDeadlineText(DateTime from, LiquidityRequirement requirement) {
+  final days = dateOnly(requirement.date).difference(dateOnly(from)).inDays;
+  final deadline = days == 0 ? '今天' : '$days 天内';
+  return '$deadline需回流 ${requirement.incrementalReturn.format()}';
+}
+
+Rect _chartPlot(Size size) =>
+    Rect.fromLTRB(76, 12, size.width - 12, size.height - 34);
+
+double _chartXForIndex(int index, int pointCount, Size size) {
+  final plot = _chartPlot(size);
+  return pointCount == 1
+      ? plot.left
+      : plot.left + plot.width * index / (pointCount - 1);
+}
+
+int _chartIndexAt(double x, int pointCount, Size size) {
+  if (pointCount <= 1) return 0;
+  final plot = _chartPlot(size);
+  final ratio = ((x - plot.left) / plot.width).clamp(0.0, 1.0);
+  return (ratio * (pointCount - 1)).round();
+}
+
+String _compactMoney(Money amount) {
+  final absolute = amount.minorUnits.abs();
+  if (absolute < 1000000) return amount.format();
+  final tenthsOfWan = absolute * 10 ~/ 1000000;
+  final sign = amount.minorUnits < 0 ? '-' : '';
+  return '$sign¥${tenthsOfWan ~/ 10}.${tenthsOfWan % 10}万';
+}
+
+TextPainter _chartTextPainter(String text, Color color) => TextPainter(
+  text: TextSpan(
+    text: text,
+    style: TextStyle(fontSize: 10, color: color),
+  ),
+  textDirection: TextDirection.ltr,
+  maxLines: 1,
+);
+
+void _paintChartText(
+  Canvas canvas,
+  String text,
+  Offset offset,
+  Color color, {
+  double maxWidth = 56,
+}) {
+  final painter = _chartTextPainter(text, color)..layout(maxWidth: maxWidth);
+  painter.paint(canvas, offset);
 }
 
 class _SectionTitle extends StatelessWidget {
@@ -1089,17 +2007,18 @@ class _LabelValue extends StatelessWidget {
 
 Future<_EventDraft?> _showEventDialog(
   BuildContext context,
-  DateTime initialDate,
-) async {
+  DateTime initialDate, {
+  CashFlowEvent? initial,
+}) async {
   final formKey = GlobalKey<FormState>();
-  var name = '';
-  var amount = '';
-  var date = initialDate;
+  var name = initial?.name ?? '';
+  var amount = initial == null ? '' : _decimalText(initial.effectiveAmount);
+  var date = initial?.effectiveDate ?? initialDate;
   final result = await showDialog<_EventDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
-        title: const Text('添加现金事件'),
+        title: Text(initial == null ? '添加现金事件' : '编辑现金事件'),
         content: SizedBox(
           width: 420,
           child: Form(
@@ -1108,6 +2027,8 @@ Future<_EventDraft?> _showEventDialog(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  key: const ValueKey('event-name'),
+                  initialValue: name,
                   autofocus: true,
                   decoration: const InputDecoration(labelText: '名称'),
                   validator: _requiredText,
@@ -1116,9 +2037,17 @@ Future<_EventDraft?> _showEventDialog(
                 const SizedBox(height: 12),
                 TextFormField(
                   key: const ValueKey('event-amount'),
-                  decoration: const InputDecoration(
-                    labelText: '金额',
+                  initialValue: amount,
+                  decoration: InputDecoration(
+                    labelText: initial == null ? '金额' : '当前状态金额',
                     hintText: '收入填正数，支出填负数',
+                    helperText: initial == null
+                        ? null
+                        : switch (initial.status) {
+                            CashFlowStatus.estimated => '本次修改预估金额',
+                            CashFlowStatus.confirmed => '本次修改确认金额，保留原预估',
+                            CashFlowStatus.settled => '本次修改实际金额，保留原预估和确认',
+                          },
                   ),
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
@@ -1155,7 +2084,7 @@ Future<_EventDraft?> _showEventDialog(
                 ),
               );
             },
-            child: const Text('保存'),
+            child: Text(initial == null ? '保存' : '保存修正'),
           ),
         ],
       ),
@@ -1308,6 +2237,7 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
   var name = '';
   var principal = '';
   var expectedReturn = '';
+  var hasReturnPlan = false;
   var investmentDate = today;
   var returnDate = today.add(const Duration(days: 30));
   final result = await showDialog<_InvestmentDraft>(
@@ -1324,6 +2254,7 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   TextFormField(
+                    key: const ValueKey('investment-name'),
                     autofocus: true,
                     decoration: const InputDecoration(labelText: '名称'),
                     validator: _requiredText,
@@ -1331,6 +2262,7 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
+                    key: const ValueKey('investment-principal'),
                     decoration: const InputDecoration(labelText: '投入本金'),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
@@ -1343,16 +2275,6 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                     onChanged: (value) => principal = value,
                   ),
                   const SizedBox(height: 12),
-                  TextFormField(
-                    decoration: const InputDecoration(labelText: '预期回流金额'),
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    validator: (value) =>
-                        _moneyError(value, allowNegative: false),
-                    onChanged: (value) => expectedReturn = value,
-                  ),
-                  const SizedBox(height: 12),
                   _DateField(
                     label: '投资日期',
                     date: investmentDate,
@@ -1360,12 +2282,34 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                         setDialogState(() => investmentDate = value),
                   ),
                   const SizedBox(height: 12),
-                  _DateField(
-                    label: '预期回流日期',
-                    date: returnDate,
+                  SwitchListTile(
+                    key: const ValueKey('investment-return-plan'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('设置预期回流计划'),
+                    subtitle: const Text('关闭时按长期持有处理，不计入未来现金流预测。'),
+                    value: hasReturnPlan,
                     onChanged: (value) =>
-                        setDialogState(() => returnDate = value),
+                        setDialogState(() => hasReturnPlan = value),
                   ),
+                  if (hasReturnPlan) ...[
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      decoration: const InputDecoration(labelText: '预期回流金额'),
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      validator: (value) =>
+                          _moneyError(value, allowNegative: false),
+                      onChanged: (value) => expectedReturn = value,
+                    ),
+                    const SizedBox(height: 12),
+                    _DateField(
+                      label: '预期回流日期',
+                      date: returnDate,
+                      onChanged: (value) =>
+                          setDialogState(() => returnDate = value),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1377,9 +2321,10 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
             child: const Text('取消'),
           ),
           FilledButton(
+            key: const ValueKey('save-investment'),
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
-              if (returnDate.isBefore(investmentDate)) {
+              if (hasReturnPlan && returnDate.isBefore(investmentDate)) {
                 ScaffoldMessenger.of(
                   context,
                 ).showSnackBar(const SnackBar(content: Text('回流日期不能早于投资日期。')));
@@ -1391,8 +2336,10 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                   name: name.trim(),
                   principal: Money.tryParse(principal)!,
                   investmentDate: investmentDate,
-                  expectedReturn: Money.tryParse(expectedReturn)!,
-                  returnDate: returnDate,
+                  expectedReturn: hasReturnPlan
+                      ? Money.tryParse(expectedReturn)!
+                      : null,
+                  returnDate: hasReturnPlan ? returnDate : null,
                 ),
               );
             },
@@ -1408,10 +2355,12 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
 Future<_AmountDateDraft?> _showInvestmentUpdateDialog(
   BuildContext context,
   Investment investment,
+  DateTime today,
 ) async {
   final formKey = GlobalKey<FormState>();
-  var amount = _decimalText(investment.expectedReturn);
-  var date = investment.expectedReturnDate;
+  var amount = _decimalText(investment.expectedReturn ?? investment.principal);
+  var date =
+      investment.expectedReturnDate ?? today.add(const Duration(days: 30));
   final result = await showDialog<_AmountDateDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
@@ -1471,10 +2420,10 @@ Future<_InvestmentReturnDraft?> _showInvestmentReturnDialog(
   Investment investment,
 ) async {
   final formKey = GlobalKey<FormState>();
-  var received = _decimalText(investment.expectedReturn);
-  var remainingDate = investment.expectedReturnDate.add(
-    const Duration(days: 7),
-  );
+  final expectedReturn = investment.expectedReturn!;
+  final expectedReturnDate = investment.expectedReturnDate!;
+  var received = _decimalText(expectedReturn);
+  var remainingDate = expectedReturnDate.add(const Duration(days: 7));
   final result = await showDialog<_InvestmentReturnDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
@@ -1492,7 +2441,7 @@ Future<_InvestmentReturnDraft?> _showInvestmentReturnDialog(
                   autofocus: true,
                   decoration: InputDecoration(
                     labelText: '实际到账金额',
-                    helperText: '预期 ${investment.expectedReturn.format()}',
+                    helperText: '预期 ${expectedReturn.format()}',
                   ),
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
@@ -1500,9 +2449,7 @@ Future<_InvestmentReturnDraft?> _showInvestmentReturnDialog(
                   validator: (value) {
                     final basic = _moneyError(value, allowNegative: false);
                     if (basic != null) return basic;
-                    if (Money.tryParse(value!)!
-                            .compareTo(investment.expectedReturn) >
-                        0) {
+                    if (Money.tryParse(value!)!.compareTo(expectedReturn) > 0) {
                       return '到账金额不能超过预期回流';
                     }
                     return null;
@@ -1529,8 +2476,8 @@ Future<_InvestmentReturnDraft?> _showInvestmentReturnDialog(
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
               final amount = Money.tryParse(received)!;
-              if (amount != investment.expectedReturn &&
-                  !remainingDate.isAfter(investment.expectedReturnDate)) {
+              if (amount != expectedReturn &&
+                  !remainingDate.isAfter(expectedReturnDate)) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('剩余金额日期必须晚于原回流日期。')),
                 );
@@ -1565,8 +2512,8 @@ class _InvestmentDraft {
   final String name;
   final Money principal;
   final DateTime investmentDate;
-  final Money expectedReturn;
-  final DateTime returnDate;
+  final Money? expectedReturn;
+  final DateTime? returnDate;
 }
 
 class _AmountDateDraft {
@@ -1588,18 +2535,19 @@ class _InvestmentReturnDraft {
 
 Future<_IncomeDraft?> _showIncomeDialog(
   BuildContext context,
-  DateTime today,
-) async {
+  DateTime today, {
+  IncomeSource? initial,
+}) async {
   final formKey = GlobalKey<FormState>();
-  var name = '';
-  var amount = '';
-  var startDate = today;
-  var frequency = RecurrenceFrequency.monthly;
+  var name = initial?.name ?? '';
+  var amount = initial == null ? '' : _decimalText(initial.expectedAmount);
+  var startDate = initial?.startDate ?? today;
+  var frequency = initial?.frequency ?? RecurrenceFrequency.monthly;
   final result = await showDialog<_IncomeDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
-        title: const Text('添加周期收入'),
+        title: Text(initial == null ? '添加周期收入' : '编辑周期收入'),
         content: SizedBox(
           width: 420,
           child: Form(
@@ -1608,6 +2556,8 @@ Future<_IncomeDraft?> _showIncomeDialog(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  key: const ValueKey('income-name'),
+                  initialValue: name,
                   autofocus: true,
                   decoration: const InputDecoration(labelText: '收入名称'),
                   validator: _requiredText,
@@ -1615,7 +2565,12 @@ Future<_IncomeDraft?> _showIncomeDialog(
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
-                  decoration: const InputDecoration(labelText: '预计净到账金额'),
+                  key: const ValueKey('income-amount'),
+                  initialValue: amount,
+                  decoration: const InputDecoration(
+                    labelText: '预计到手金额',
+                    helperText: '实际进入银行卡的税后金额',
+                  ),
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                   ),
@@ -1628,6 +2583,7 @@ Future<_IncomeDraft?> _showIncomeDialog(
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<RecurrenceFrequency>(
+                  key: const ValueKey('income-frequency'),
                   initialValue: frequency,
                   decoration: const InputDecoration(labelText: '频率'),
                   items: [
@@ -1655,6 +2611,7 @@ Future<_IncomeDraft?> _showIncomeDialog(
             child: const Text('取消'),
           ),
           FilledButton(
+            key: const ValueKey('save-income'),
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
               Navigator.pop(
@@ -1678,19 +2635,21 @@ Future<_IncomeDraft?> _showIncomeDialog(
 
 Future<_CreditCardDraft?> _showCreditCardDialog(
   BuildContext context,
-  DateTime today,
-) async {
+  DateTime today, {
+  CreditCard? initial,
+}) async {
   final formKey = GlobalKey<FormState>();
-  var name = '';
-  var expectedBill = '';
-  var statementDay = '${today.day}';
-  var paymentDay = '5';
-  var statementDate = today;
+  var name = initial?.name ?? '';
+  var expectedBill = initial == null
+      ? ''
+      : _decimalText(initial.defaultExpectedBill);
+  var statementDay = '${initial?.statementDay ?? today.day}';
+  var paymentDay = '${initial?.paymentDay ?? 5}';
   final result = await showDialog<_CreditCardDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
-        title: const Text('安排信用卡账单'),
+        title: Text(initial == null ? '添加信用卡' : '编辑信用卡'),
         content: SizedBox(
           width: 440,
           child: SingleChildScrollView(
@@ -1700,6 +2659,8 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   TextFormField(
+                    key: const ValueKey('card-name'),
+                    initialValue: name,
                     autofocus: true,
                     decoration: const InputDecoration(labelText: '信用卡名称'),
                     validator: _requiredText,
@@ -1707,6 +2668,8 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
+                    key: const ValueKey('card-expected-bill'),
+                    initialValue: expectedBill,
                     decoration: const InputDecoration(labelText: '预估账单金额'),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
@@ -1720,6 +2683,7 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                     children: [
                       Expanded(
                         child: TextFormField(
+                          key: const ValueKey('card-statement-day'),
                           initialValue: statementDay,
                           decoration: const InputDecoration(labelText: '账单日'),
                           keyboardType: TextInputType.number,
@@ -1730,6 +2694,7 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                       const SizedBox(width: 12),
                       Expanded(
                         child: TextFormField(
+                          key: const ValueKey('card-payment-day'),
                           initialValue: paymentDay,
                           decoration: const InputDecoration(labelText: '还款日'),
                           keyboardType: TextInputType.number,
@@ -1738,13 +2703,6 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                         ),
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 12),
-                  _DateField(
-                    label: '本期账单日期',
-                    date: statementDate,
-                    onChanged: (value) =>
-                        setDialogState(() => statementDate = value),
                   ),
                 ],
               ),
@@ -1757,6 +2715,7 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
             child: const Text('取消'),
           ),
           FilledButton(
+            key: const ValueKey('save-card'),
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
               Navigator.pop(
@@ -1766,7 +2725,6 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
                   expectedBill: Money.tryParse(expectedBill)!,
                   statementDay: int.parse(statementDay),
                   paymentDay: int.parse(paymentDay),
-                  statementDate: statementDate,
                 ),
               );
             },
@@ -1799,14 +2757,12 @@ class _CreditCardDraft {
     required this.expectedBill,
     required this.statementDay,
     required this.paymentDay,
-    required this.statementDate,
   });
 
   final String name;
   final Money expectedBill;
   final int statementDay;
   final int paymentDay;
-  final DateTime statementDate;
 }
 
 String? _requiredText(String? value) =>
@@ -1851,6 +2807,67 @@ String _decimalText(Money amount) {
 String _formatDate(DateTime date) =>
     '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
 
+String _shortDate(DateTime date) => '${date.month}/${date.day}';
+
+DateTime _timelineThrough(DateTime today, _TimelineRange range) =>
+    switch (range) {
+      _TimelineRange.oneMonth => clampedDate(
+        today.year,
+        today.month + 1,
+        today.day,
+      ),
+      _TimelineRange.threeMonths => clampedDate(
+        today.year,
+        today.month + 3,
+        today.day,
+      ),
+      _TimelineRange.sixMonths => clampedDate(
+        today.year,
+        today.month + 6,
+        today.day,
+      ),
+      _TimelineRange.oneYear => clampedDate(
+        today.year + 1,
+        today.month,
+        today.day,
+      ),
+      _TimelineRange.all => DateTime.utc(9999, 12, 31),
+    };
+
+DateTime _timelineFrom(DateTime today, _TimelineRange range) => switch (range) {
+  _TimelineRange.oneMonth => clampedDate(
+    today.year,
+    today.month - 1,
+    today.day,
+  ),
+  _TimelineRange.threeMonths => clampedDate(
+    today.year,
+    today.month - 3,
+    today.day,
+  ),
+  _TimelineRange.sixMonths => clampedDate(
+    today.year,
+    today.month - 6,
+    today.day,
+  ),
+  _TimelineRange.oneYear => clampedDate(today.year - 1, today.month, today.day),
+  _TimelineRange.all => DateTime.utc(1),
+};
+
+String _timelineRangeText(_TimelineRange range) => switch (range) {
+  _TimelineRange.oneMonth => '前后 1 个月',
+  _TimelineRange.threeMonths => '前后 3 个月',
+  _TimelineRange.sixMonths => '前后 6 个月',
+  _TimelineRange.oneYear => '前后 1 年',
+  _TimelineRange.all => '全部',
+};
+
+String _timelineStatusText(_TimelineStatus status) => switch (status) {
+  _TimelineStatus.all => '全部状态',
+  _TimelineStatus.open => '待处理',
+  _TimelineStatus.settled => '已结算',
+};
+
 String _statusText(CashFlowStatus status) => switch (status) {
   CashFlowStatus.estimated => '预估',
   CashFlowStatus.confirmed => '已确认',
@@ -1867,9 +2884,12 @@ String _actionText(String action) => switch (action) {
   'manual_created' => '手动创建',
   'confirmed' => '确认金额',
   'settled' => '记录结算',
+  'event_edited' => '编辑事件',
+  'status_reverted' => '更正状态',
   'credit_card_estimated' => '信用卡预估',
   'credit_card_confirmed' => '信用卡账单确认',
   'credit_card_settled' => '信用卡还款',
+  'credit_card_corrected' => '修正信用卡实际扣款',
   'investment_created' => '创建投资',
   'investment_return_updated' => '更新投资回流',
   'investment_return_recorded' => '记录投资到账',

@@ -100,6 +100,53 @@ class CashFlowEvent {
     confirmedAmount: confirmedAmount,
     actualAmount: amount,
   );
+
+  CashFlowEvent reviseCurrent({
+    required String name,
+    required DateTime effectiveDate,
+    required Money amount,
+  }) => switch (status) {
+    CashFlowStatus.estimated => CashFlowEvent(
+      id: id,
+      name: name,
+      effectiveDate: effectiveDate,
+      expectedAmount: amount,
+    ),
+    CashFlowStatus.confirmed => CashFlowEvent(
+      id: id,
+      name: name,
+      effectiveDate: effectiveDate,
+      expectedAmount: expectedAmount,
+      confirmedAmount: amount,
+    ),
+    CashFlowStatus.settled => CashFlowEvent(
+      id: id,
+      name: name,
+      effectiveDate: effectiveDate,
+      expectedAmount: expectedAmount,
+      confirmedAmount: confirmedAmount,
+      actualAmount: amount,
+    ),
+  };
+
+  CashFlowEvent revertStatus() => switch (status) {
+    CashFlowStatus.estimated => throw StateError(
+      'Estimated events cannot be reverted',
+    ),
+    CashFlowStatus.confirmed => CashFlowEvent(
+      id: id,
+      name: name,
+      effectiveDate: effectiveDate,
+      expectedAmount: expectedAmount,
+    ),
+    CashFlowStatus.settled => CashFlowEvent(
+      id: id,
+      name: name,
+      effectiveDate: effectiveDate,
+      expectedAmount: expectedAmount,
+      confirmedAmount: confirmedAmount ?? actualAmount,
+    ),
+  };
 }
 
 class CashFlowEventRevision {
@@ -185,10 +232,18 @@ class CreditCard {
     final paymentDate = paymentDateForStatement(statementDate);
     return CashFlowEvent(
       id: '$id-${_dateKey(paymentDate)}',
-      name: '$name repayment',
+      name: '$name 还款',
       effectiveDate: paymentDate,
       expectedAmount: -defaultExpectedBill,
     );
+  }
+
+  DateTime nextStatementDate(DateTime from) {
+    final start = dateOnly(from);
+    final thisMonth = clampedDate(start.year, start.month, statementDay);
+    return thisMonth.isBefore(start)
+        ? clampedDate(start.year, start.month + 1, statementDay)
+        : thisMonth;
   }
 }
 
@@ -233,13 +288,18 @@ class Investment {
     required this.name,
     required this.principal,
     required this.investmentDate,
-    required this.expectedReturn,
-    required this.expectedReturnDate,
+    this.expectedReturn,
+    this.expectedReturnDate,
   }) {
     if (principal.minorUnits <= 0) {
       throw ArgumentError.value(principal, 'principal', 'must be positive');
     }
-    if (expectedReturn.minorUnits < 0) {
+    if ((expectedReturn == null) != (expectedReturnDate == null)) {
+      throw ArgumentError(
+        'Expected return amount and date must both be set or both be omitted',
+      );
+    }
+    if (expectedReturn != null && expectedReturn!.minorUnits < 0) {
       throw ArgumentError.value(
         expectedReturn,
         'expectedReturn',
@@ -252,8 +312,11 @@ class Investment {
   final String name;
   final Money principal;
   final DateTime investmentDate;
-  final Money expectedReturn;
-  final DateTime expectedReturnDate;
+  final Money? expectedReturn;
+  final DateTime? expectedReturnDate;
+
+  bool get hasReturnPlan =>
+      expectedReturn != null && expectedReturnDate != null;
 
   List<CashFlowEvent> get initialEvents => [
     CashFlowEvent(
@@ -263,20 +326,26 @@ class Investment {
       expectedAmount: -principal,
       actualAmount: -principal,
     ),
-    CashFlowEvent(
-      id: '$id-return',
-      name: '$name return',
-      effectiveDate: expectedReturnDate,
-      expectedAmount: expectedReturn,
-    ),
+    if (hasReturnPlan)
+      CashFlowEvent(
+        id: '$id-return',
+        name: '$name return',
+        effectiveDate: expectedReturnDate!,
+        expectedAmount: expectedReturn!,
+      ),
   ];
 
   List<CashFlowEvent> recordReturn({
     required Money received,
     DateTime? remainingDate,
   }) {
+    if (!hasReturnPlan) {
+      throw StateError('Investment has no return plan');
+    }
+    final plannedReturn = expectedReturn!;
+    final plannedDate = expectedReturnDate!;
     if (received.minorUnits < 0 ||
-        received.minorUnits > expectedReturn.minorUnits) {
+        received.minorUnits > plannedReturn.minorUnits) {
       throw ArgumentError.value(
         received,
         'received',
@@ -287,14 +356,14 @@ class Investment {
     final settled = CashFlowEvent(
       id: '$id-return',
       name: '$name return',
-      effectiveDate: expectedReturnDate,
-      expectedAmount: expectedReturn,
+      effectiveDate: plannedDate,
+      expectedAmount: plannedReturn,
       actualAmount: received,
     );
-    final remaining = expectedReturn - received;
+    final remaining = plannedReturn - received;
     if (remaining == Money.zero) return [settled];
     if (remainingDate == null ||
-        !dateOnly(remainingDate).isAfter(dateOnly(expectedReturnDate))) {
+        !dateOnly(remainingDate).isAfter(dateOnly(plannedDate))) {
       throw ArgumentError.value(
         remainingDate,
         'remainingDate',

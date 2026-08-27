@@ -30,6 +30,52 @@ void main() {
     expect(Money.tryParse('not money'), isNull);
   });
 
+  test('event status correction moves back one step', () {
+    final estimated = CashFlowEvent(
+      id: 'salary',
+      name: 'Salary',
+      effectiveDate: DateTime.utc(2026, 9, 15),
+      expectedAmount: const Money(2500000),
+    );
+    final settled = estimated
+        .confirm(const Money(2480000))
+        .settle(const Money(2453200));
+
+    final confirmed = settled.revertStatus();
+    final revertedEstimate = confirmed.revertStatus();
+
+    expect(confirmed.status, CashFlowStatus.confirmed);
+    expect(confirmed.confirmedAmount, const Money(2480000));
+    expect(confirmed.actualAmount, isNull);
+    expect(revertedEstimate.status, CashFlowStatus.estimated);
+    expect(revertedEstimate.expectedAmount, const Money(2500000));
+    expect(() => estimated.revertStatus(), throwsStateError);
+  });
+
+  test('event revision changes only the amount for its current status', () {
+    final estimated = CashFlowEvent(
+      id: 'salary',
+      name: 'Salary',
+      effectiveDate: DateTime.utc(2026, 9, 15),
+      expectedAmount: const Money(2500000),
+    );
+    final confirmed = estimated.confirm(const Money(2480000));
+    final settled = confirmed.settle(const Money(2453200));
+
+    final revised = settled.reviseCurrent(
+      name: 'Corrected salary',
+      effectiveDate: DateTime.utc(2026, 9, 16),
+      amount: const Money(2460000),
+    );
+
+    expect(revised.status, CashFlowStatus.settled);
+    expect(revised.name, 'Corrected salary');
+    expect(revised.effectiveDate, DateTime.utc(2026, 9, 16));
+    expect(revised.expectedAmount, const Money(2500000));
+    expect(revised.confirmedAmount, const Money(2480000));
+    expect(revised.actualAmount, const Money(2460000));
+  });
+
   test('credit card statement maps to a future repayment event', () {
     final card = CreditCard(
       id: 'card',
@@ -43,6 +89,10 @@ void main() {
     expect(event.effectiveDate, DateTime.utc(2026, 9, 5));
     expect(event.effectiveAmount, const Money(-800000));
     expect(event.status, CashFlowStatus.estimated);
+    expect(
+      card.nextStatementDate(DateTime.utc(2026, 8, 19)),
+      DateTime.utc(2026, 9, 18),
+    );
   });
 
   test('income distinguishes net input from gross calculation output', () {
@@ -96,4 +146,21 @@ void main() {
       expect(events.last.expectedAmount, const Money(1060000));
     },
   );
+
+  test('long-term investment without return plan only records principal', () {
+    final investment = Investment(
+      id: 'long-term',
+      name: 'Index fund',
+      principal: const Money(3000000),
+      investmentDate: DateTime.utc(2026, 8, 17),
+    );
+
+    expect(investment.hasReturnPlan, isFalse);
+    expect(investment.initialEvents, hasLength(1));
+    expect(investment.initialEvents.single.status, CashFlowStatus.settled);
+    expect(
+      () => investment.recordReturn(received: const Money(1000000)),
+      throwsStateError,
+    );
+  });
 }

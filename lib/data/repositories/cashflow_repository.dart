@@ -49,6 +49,42 @@ class CashflowRepository {
     );
   }
 
+  ({String accountId, Money amount})? cashPostingForEvent(String eventId) {
+    final rows = database.connection.select(
+      'SELECT account_id, amount_minor FROM cash_postings WHERE event_id = ?',
+      [eventId],
+    );
+    if (rows.isEmpty) return null;
+    return (
+      accountId: rows.single['account_id'] as String,
+      amount: Money(rows.single['amount_minor'] as int),
+    );
+  }
+
+  void saveCashPosting({
+    required String eventId,
+    required String accountId,
+    required Money amount,
+  }) {
+    database.connection.execute(
+      '''
+        INSERT INTO cash_postings (event_id, account_id, amount_minor)
+        VALUES (?, ?, ?)
+        ON CONFLICT (event_id) DO UPDATE SET
+          account_id = excluded.account_id,
+          amount_minor = excluded.amount_minor
+      ''',
+      [eventId, accountId, amount.minorUnits],
+    );
+  }
+
+  void deleteCashPosting(String eventId) {
+    database.connection.execute(
+      'DELETE FROM cash_postings WHERE event_id = ?',
+      [eventId],
+    );
+  }
+
   bool saveEvent(CashFlowEvent event, {String action = 'saved'}) {
     if (action.isEmpty) throw ArgumentError.value(action, 'action');
 
@@ -92,6 +128,12 @@ class CashflowRepository {
       [id],
     );
     return rows.isEmpty ? null : _eventFromRow(rows.single);
+  }
+
+  void deleteEvent(String id) {
+    database.connection.execute('DELETE FROM cash_flow_events WHERE id = ?', [
+      id,
+    ]);
   }
 
   List<CashFlowEvent> get events => database.connection
@@ -263,8 +305,10 @@ class CashflowRepository {
         investment.name,
         investment.principal.minorUnits,
         _dateText(investment.investmentDate),
-        investment.expectedReturn.minorUnits,
-        _dateText(investment.expectedReturnDate),
+        investment.expectedReturn?.minorUnits,
+        investment.expectedReturnDate == null
+            ? null
+            : _dateText(investment.expectedReturnDate!),
       ],
     );
   }
@@ -277,10 +321,8 @@ class CashflowRepository {
           name: row['name'] as String,
           principal: Money(row['principal_minor'] as int),
           investmentDate: DateTime.parse(row['investment_date'] as String),
-          expectedReturn: Money(row['expected_return_minor'] as int),
-          expectedReturnDate: DateTime.parse(
-            row['expected_return_date'] as String,
-          ),
+          expectedReturn: _optionalMoney(row['expected_return_minor']),
+          expectedReturnDate: _optionalDate(row['expected_return_date']),
         ),
       )
       .toList(growable: false);
@@ -371,8 +413,8 @@ Investment _investmentFromRow(Map<String, dynamic> row) => Investment(
   name: row['name'] as String,
   principal: Money(row['principal_minor'] as int),
   investmentDate: DateTime.parse(row['investment_date'] as String),
-  expectedReturn: Money(row['expected_return_minor'] as int),
-  expectedReturnDate: DateTime.parse(row['expected_return_date'] as String),
+  expectedReturn: _optionalMoney(row['expected_return_minor']),
+  expectedReturnDate: _optionalDate(row['expected_return_date']),
 );
 
 bool _sameEvent(CashFlowEvent first, CashFlowEvent second) =>
