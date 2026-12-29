@@ -11,11 +11,13 @@ class CashflowApp extends StatelessWidget {
     super.key,
     required this.service,
     this.now,
+    this.nowProvider,
     this.onDispose,
-  });
+  }) : assert(now == null || nowProvider == null);
 
   final CashflowService service;
   final DateTime? now;
+  final DateTime Function()? nowProvider;
   final VoidCallback? onDispose;
 
   @override
@@ -34,7 +36,7 @@ class CashflowApp extends StatelessWidget {
       ),
       home: _CashflowShell(
         service: service,
-        today: dateOnly(now ?? DateTime.now()),
+        nowProvider: nowProvider ?? () => now ?? DateTime.now(),
         onDispose: onDispose,
       ),
     );
@@ -44,20 +46,22 @@ class CashflowApp extends StatelessWidget {
 class _CashflowShell extends StatefulWidget {
   const _CashflowShell({
     required this.service,
-    required this.today,
+    required this.nowProvider,
     this.onDispose,
   });
 
   final CashflowService service;
-  final DateTime today;
+  final DateTime Function() nowProvider;
   final VoidCallback? onDispose;
 
   @override
   State<_CashflowShell> createState() => _CashflowShellState();
 }
 
-class _CashflowShellState extends State<_CashflowShell> {
+class _CashflowShellState extends State<_CashflowShell>
+    with WidgetsBindingObserver {
   var _selectedIndex = 0;
+  late DateTime _today;
 
   static const _destinations = [
     (icon: Icons.dashboard_outlined, selected: Icons.dashboard, label: '概览'),
@@ -67,7 +71,26 @@ class _CashflowShellState extends State<_CashflowShell> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _today = _readToday();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didUpdateWidget(covariant _CashflowShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _today = _readToday();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.onDispose?.call();
     super.dispose();
   }
@@ -75,20 +98,20 @@ class _CashflowShellState extends State<_CashflowShell> {
   @override
   Widget build(BuildContext context) {
     final page = switch (_selectedIndex) {
-      0 => _DashboardPage(service: widget.service, today: widget.today),
+      0 => _DashboardPage(service: widget.service, today: _today),
       1 => _TimelinePage(
         service: widget.service,
-        today: widget.today,
+        today: _today,
         onChanged: _refresh,
       ),
       2 => _InvestmentsPage(
         service: widget.service,
-        today: widget.today,
+        today: _today,
         onChanged: _refresh,
       ),
       _ => _SettingsPage(
         service: widget.service,
-        today: widget.today,
+        today: _today,
         onChanged: _refresh,
       ),
     };
@@ -101,6 +124,7 @@ class _CashflowShellState extends State<_CashflowShell> {
             title: Text(_destinations[_selectedIndex].label),
             actions: [
               IconButton(
+                key: const ValueKey('refresh-data'),
                 tooltip: '刷新',
                 onPressed: _refresh,
                 icon: const Icon(Icons.refresh),
@@ -157,23 +181,49 @@ class _CashflowShellState extends State<_CashflowShell> {
 
   void _selectPage(int index) => setState(() => _selectedIndex = index);
 
-  void _refresh() => setState(() {});
+  DateTime _readToday() => dateOnly(widget.nowProvider());
+
+  void _refresh() => setState(() => _today = _readToday());
 }
 
-class _DashboardPage extends StatelessWidget {
+class _DashboardPage extends StatefulWidget {
   const _DashboardPage({required this.service, required this.today});
 
   final CashflowService service;
   final DateTime today;
 
   @override
+  State<_DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<_DashboardPage> {
+  BalancePoint? _selectedPoint;
+
+  @override
   Widget build(BuildContext context) {
+    final service = widget.service;
+    final today = widget.today;
     final through = today.add(const Duration(days: 90));
     final analysis = service.analyze(
       from: today,
       through: through,
-      deployment: service.currentCash,
+      deployment: service.currentCash.minorUnits < 0
+          ? Money.zero
+          : service.currentCash,
     );
+    final selectedPoint = _selectedPoint;
+    final overviewAnalysis = selectedPoint == null
+        ? analysis
+        : service.analyzeRemainingFromBalance(
+            balance: selectedPoint.balance,
+            from: selectedPoint.date,
+            through: through,
+          );
+    final overviewDate = selectedPoint?.date ?? today;
+    final nextReturn = overviewAnalysis.requiredReturnSchedule.isEmpty
+        ? null
+        : overviewAnalysis.requiredReturnSchedule.first;
+    final temporaryCapital = overviewAnalysis.temporaryDeployableCapital;
     final forecastEvents = service.events
         .where(
           (event) =>
@@ -182,7 +232,12 @@ class _DashboardPage extends StatelessWidget {
               event.status != CashFlowStatus.settled,
         )
         .toList(growable: false);
-    final upcoming = forecastEvents.take(6).toList(growable: false);
+    final investmentEventIds = forecastEvents
+        .where((event) => service.isInvestmentEvent(event.id))
+        .map((event) => event.id)
+        .toSet();
+    final dueReminders = service.dueReminders(today);
+    final returnSchedule = overviewAnalysis.requiredReturnSchedule;
 
     return _PageFrame(
       child: ListView(
@@ -205,25 +260,38 @@ class _DashboardPage extends StatelessWidget {
                   crossAxisCount: columns,
                   mainAxisSpacing: 12,
                   crossAxisSpacing: 12,
-                  mainAxisExtent: 132,
+                  mainAxisExtent: 176,
                 ),
                 itemBuilder: (context, index) => switch (index) {
                   0 => _MetricCard(
-                    label: '当前现金',
-                    value: analysis.currentCash.format(),
+                    label: selectedPoint == null ? '当前现金' : '选中日期预计现金',
+                    value: overviewAnalysis.currentCash.format(),
+                    detail: selectedPoint == null
+                        ? null
+                        : _formatDate(selectedPoint.date),
                     icon: Icons.account_balance_wallet_outlined,
+                    valueKey: const ValueKey('overview-cash-value'),
                   ),
                   1 => _MetricCard(
-                    label: '可投入资金',
-                    value: analysis.deployableCapital.format(),
+                    label: '无需回流可投入资金',
+                    value: overviewAnalysis.deployableCapital.format(),
+                    detail: '截至 ${_formatDate(through)} 无需安排回流',
                     icon: Icons.rocket_launch_outlined,
+                    valueKey: const ValueKey('overview-no-return-value'),
                   ),
-                  _ => _MetricCard(
-                    label: '未来最低余额',
-                    value: analysis.forecast.minimumBalance.format(),
-                    detail: _formatDate(analysis.forecast.minimumBalanceDate),
-                    icon: Icons.south_east,
+                  2 => _MetricCard(
+                    label: '预留后可投入资金',
+                    value: temporaryCapital.format(),
+                    detail: _reservedInvestmentDetail(
+                      overviewAnalysis.investmentReserve,
+                      overviewDate,
+                      through,
+                      nextReturn,
+                    ),
+                    icon: Icons.timelapse_outlined,
+                    valueKey: const ValueKey('overview-temporary-value'),
                   ),
+                  _ => throw StateError('Unexpected dashboard metric'),
                 },
               );
             },
@@ -237,114 +305,120 @@ class _DashboardPage extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _ReturnRequirementSummary(
-                    from: today,
-                    requirements: analysis.requiredReturnSchedule,
+                  Text(
+                    '最低预计余额 ${analysis.forecast.minimumBalance.format()}'
+                    ' · ${_formatDate(analysis.forecast.minimumBalanceDate)}',
+                    key: const ValueKey('cash-chart-minimum'),
+                    style: Theme.of(context).textTheme.bodySmall,
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   SizedBox(
                     height: 240,
                     child: _CashBalanceChart(
                       forecast: analysis.forecast,
                       from: today,
                       through: through,
-                      returnSchedule: analysis.requiredReturnSchedule,
+                      returnSchedule: returnSchedule,
+                      investmentReserve: overviewAnalysis.investmentReserve,
                       events: forecastEvents,
+                      investmentEventIds: investmentEventIds,
+                      onSelectionChanged: _selectPoint,
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  _CashChangeLegend(events: forecastEvents),
+                  const SizedBox(height: 8),
+                  const _CashChartLegend(),
+                  const SizedBox(height: 4),
+                  ExpansionTile(
+                    key: const ValueKey('cash-change-expansion'),
+                    tilePadding: EdgeInsets.zero,
+                    childrenPadding: const EdgeInsets.only(bottom: 8),
+                    leading: const Icon(Icons.swap_vert),
+                    title: const Text('现金变化节点'),
+                    subtitle: Text('${forecastEvents.length} 个未来现金事件'),
+                    children: [_CashChangeLegend(events: forecastEvents)],
+                  ),
                 ],
               ),
             ),
           ),
           const SizedBox(height: 24),
           _SectionTitle(
-            title: '资金回流节点',
-            count: analysis.requiredReturnSchedule.length,
+            title: selectedPoint == null
+                ? '资金回流计划'
+                : '${_formatDate(overviewDate)} 起的资金回流计划',
+            count: returnSchedule.length,
+            key: const ValueKey('return-plan-title'),
           ),
           const SizedBox(height: 4),
-          const Text('“回流”指把已投入的资金转回可用现金，以便按时支付后续现金事件；这里只提示期限和金额，不会自动记成收入。'),
+          Text(
+            returnSchedule.length == 1
+                ? '当前预测仅有 1 个回流节点。回流是把投入资金转回可用现金，不会自动记成收入。'
+                : '显示从${selectedPoint == null ? '今天' : '选中日期'}开始的全部回流节点；回流不会自动记成收入。',
+          ),
           const SizedBox(height: 8),
           Card(
-            child: analysis.requiredReturnSchedule.isEmpty
+            child: returnSchedule.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.all(20),
                     child: Text('当前计划期内没有必须回流的资金。'),
                   )
                 : Column(
                     children: [
-                      for (final item in analysis.requiredReturnSchedule)
+                      for (final (index, item) in returnSchedule.indexed)
                         ListTile(
+                          key: ValueKey(
+                            'return-node-${_formatDate(item.date)}',
+                          ),
                           leading: const Icon(Icons.flag_outlined),
-                          title: Text(_formatDate(item.date)),
+                          title: Text(
+                            index == 0
+                                ? '下一节点 · ${_formatDate(item.date)}'
+                                : _formatDate(item.date),
+                          ),
                           subtitle: Text(
-                            '该节点新增需转回 ${item.incrementalReturn.format()}',
+                            index == 0
+                                ? '需准备现金 ${item.cumulativeReturn.format()}'
+                                : '需准备现金增加至 ${item.cumulativeReturn.format()}',
                           ),
-                          trailing: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              const Text('截至该日累计'),
-                              Text(
-                                item.cumulativeReturn.format(),
-                                style: Theme.of(context).textTheme.titleMedium,
-                              ),
-                            ],
-                          ),
+                          trailing: index == 0
+                              ? null
+                              : Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    const Text('本节点新增'),
+                                    Text(
+                                      item.incrementalReturn.format(),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
+                                    ),
+                                  ],
+                                ),
                         ),
                     ],
                   ),
           ),
-          const SizedBox(height: 24),
-          _SectionTitle(title: '近期现金事件', count: upcoming.length),
-          const SizedBox(height: 8),
-          Card(
-            child: upcoming.isEmpty
-                ? const Padding(
-                    padding: EdgeInsets.all(20),
-                    child: Text('还没有未来现金事件，请到“时间线”添加。'),
-                  )
-                : Column(
-                    children: [
-                      for (final event in upcoming)
-                        ListTile(
-                          leading: Icon(
-                            event.effectiveAmount.minorUnits >= 0
-                                ? Icons.arrow_downward
-                                : Icons.arrow_upward,
-                          ),
-                          title: Text(event.name),
-                          subtitle: Text(
-                            '${_formatDate(event.effectiveDate)} · ${_statusText(event.status)}',
-                          ),
-                          trailing: _AmountText(event.effectiveAmount),
-                        ),
-                    ],
-                  ),
-          ),
-          if (service.reminders.any(
-            (reminder) => !reminder.dueDate.isAfter(today),
-          )) ...[
+          if (dueReminders.isNotEmpty) ...[
             const SizedBox(height: 24),
-            _SectionTitle(
-              title: '到期与逾期提醒',
-              count: service.reminders
-                  .where((reminder) => !reminder.dueDate.isAfter(today))
-                  .length,
-            ),
+            _SectionTitle(title: '待处理事项', count: dueReminders.length),
+            const SizedBox(height: 4),
+            const Text('这里只显示已经到期且仍需要你确认的事项；处理后会自动进入下一状态或从列表消失。'),
             const SizedBox(height: 8),
             Card(
               child: Column(
                 children: [
-                  for (final reminder
-                      in service.reminders
-                          .where((reminder) => !reminder.dueDate.isAfter(today))
-                          .take(6))
-                    ListTile(
-                      leading: const Icon(Icons.notifications_none),
-                      title: Text(reminder.title),
-                      trailing: Text(_formatDate(reminder.dueDate)),
+                  for (final reminder in dueReminders)
+                    _ReminderActionTile(
+                      reminder: reminder,
+                      event: service.eventById(reminder.relatedId)!,
+                      isCreditCard: service.isCreditCardEvent(
+                        reminder.relatedId,
+                      ),
+                      isInvestmentContribution: service
+                          .isInvestmentContributionEvent(reminder.relatedId),
+                      today: today,
+                      onResolve: () => _resolveReminder(context, reminder),
                     ),
                 ],
               ),
@@ -353,6 +427,60 @@ class _DashboardPage extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  void _selectPoint(BalancePoint? point) {
+    if (_selectedPoint?.date == point?.date) return;
+    setState(() => _selectedPoint = point);
+  }
+
+  Future<void> _resolveReminder(BuildContext context, Reminder reminder) async {
+    final event = widget.service.eventById(reminder.relatedId);
+    if (event == null || event.status == CashFlowStatus.settled) {
+      setState(() {});
+      return;
+    }
+    final isCreditCard = widget.service.isCreditCardEvent(event.id);
+    final isInvestmentContribution = widget.service
+        .isInvestmentContributionEvent(event.id);
+    final isSettlement = event.status == CashFlowStatus.confirmed;
+    final amount = await _showMoneyDialog(
+      context,
+      title: isInvestmentContribution
+          ? isSettlement
+                ? '核对旧版投资金额'
+                : '确认实际投资金额'
+          : isCreditCard
+          ? isSettlement
+                ? '确认信用卡实际扣款'
+                : '确认信用卡账单金额'
+          : isSettlement
+          ? '记录实际到账/扣款'
+          : '确认金额',
+      initial: isCreditCard || isInvestmentContribution
+          ? -event.effectiveAmount
+          : event.effectiveAmount,
+      allowNegative: !isCreditCard && !isInvestmentContribution,
+    );
+    if (amount == null || !context.mounted) return;
+    _runAction(context, () {
+      if (isInvestmentContribution) {
+        widget.service.completeInvestmentContribution(event.id, amount);
+      } else if (isCreditCard) {
+        if (isSettlement) {
+          widget.service.settleCreditCardPayment(event.id, amount);
+        } else {
+          widget.service.confirmCreditCardBill(event.id, amount);
+        }
+      } else if (isSettlement) {
+        widget.service.settleEvent(event.id, amount);
+      } else {
+        widget.service.confirmEvent(event.id, amount);
+      }
+      setState(() {});
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('待处理事项已更新。')));
+    });
   }
 }
 
@@ -409,7 +537,7 @@ class _TimelinePageState extends State<_TimelinePage> {
         children: [
           _PageHeader(
             title: '现金事件',
-            subtitle: '预估 → 已确认 → 已结算，每次变化及后续修正都会保留历史。',
+            subtitle: '普通事件分确认与结算；投资确认后直接完成并更新现金。',
             actionLabel: '添加事件',
             actionIcon: Icons.add,
             onAction: () => _addEvent(context),
@@ -421,7 +549,7 @@ class _TimelinePageState extends State<_TimelinePage> {
                 leading: Icon(Icons.info_outline),
                 title: Text('确认与结算有什么区别？'),
                 subtitle: Text(
-                  '确认：金额已经确定，但资金还没有实际收付。结算：资金已经实际到账或扣款，并同步增减当前现金。已结算事件不会删除，仍可查询、编辑和查看历史。',
+                  '普通事件确认后，金额已确定但资金尚未收付；结算才会更新现金。投资没有这段间隔，确认实际投入金额时会直接完成结算并扣减现金。信用卡仍按出账与还款分开处理。',
                 ),
               ),
             ),
@@ -489,7 +617,18 @@ class _TimelinePageState extends State<_TimelinePage> {
                     itemBuilder: (context, index) => _EventCard(
                       event: events[index],
                       onConfirm: () =>
-                          _changeAmount(context, events[index], settle: false),
+                          widget.service.isInvestmentContributionEvent(
+                            events[index].id,
+                          )
+                          ? _completeInvestmentContribution(
+                              context,
+                              events[index],
+                            )
+                          : _changeAmount(
+                              context,
+                              events[index],
+                              settle: false,
+                            ),
                       onSettle: () =>
                           _changeAmount(context, events[index], settle: true),
                       onHistory: () => _showEventHistory(
@@ -500,6 +639,8 @@ class _TimelinePageState extends State<_TimelinePage> {
                       onPost: () => _postSettlement(context, events[index]),
                       onRevert: () => _revertStatus(context, events[index]),
                       isPosted: widget.service.isEventPosted(events[index].id),
+                      isInvestmentContribution: widget.service
+                          .isInvestmentContributionEvent(events[index].id),
                       isDue:
                           events[index].status != CashFlowStatus.settled &&
                           !events[index].effectiveDate.isAfter(widget.today),
@@ -567,15 +708,36 @@ class _TimelinePageState extends State<_TimelinePage> {
     });
   }
 
+  Future<void> _completeInvestmentContribution(
+    BuildContext context,
+    CashFlowEvent event,
+  ) async {
+    final amount = await _showMoneyDialog(
+      context,
+      title: event.status == CashFlowStatus.confirmed ? '核对旧版投资金额' : '确认实际投资金额',
+      initial: -event.effectiveAmount,
+      allowNegative: false,
+    );
+    if (amount == null || !context.mounted) return;
+    _runAction(context, () {
+      widget.service.completeInvestmentContribution(event.id, amount);
+      widget.onChanged();
+    });
+  }
+
   Future<void> _revertStatus(BuildContext context, CashFlowEvent event) async {
+    final isInvestmentContribution = widget.service
+        .isInvestmentContributionEvent(event.id);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('更正事件状态'),
         content: Text(
-          event.status == CashFlowStatus.settled
-              ? '将“${event.name}”退回已确认状态。原结算记录仍保留在历史中。'
-              : '将“${event.name}”退回预估状态。原确认记录仍保留在历史中。',
+          isInvestmentContribution && event.status == CashFlowStatus.settled
+              ? '将“${_eventDisplayName(event)}”退回预估状态，并从当前现金撤销这笔投资扣款。原记录仍保留在历史中。'
+              : event.status == CashFlowStatus.settled
+              ? '将“${_eventDisplayName(event)}”退回已确认状态。原结算记录仍保留在历史中。'
+              : '将“${_eventDisplayName(event)}”退回预估状态。原确认记录仍保留在历史中。',
         ),
         actions: [
           TextButton(
@@ -640,6 +802,7 @@ class _EventCard extends StatelessWidget {
     required this.onPost,
     required this.onRevert,
     required this.isPosted,
+    required this.isInvestmentContribution,
     required this.isDue,
   });
 
@@ -651,6 +814,7 @@ class _EventCard extends StatelessWidget {
   final VoidCallback onPost;
   final VoidCallback onRevert;
   final bool isPosted;
+  final bool isInvestmentContribution;
   final bool isDue;
 
   @override
@@ -662,7 +826,7 @@ class _EventCard extends StatelessWidget {
           children: [
             Flexible(
               child: Text(
-                event.name,
+                _eventDisplayName(event),
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
@@ -676,6 +840,17 @@ class _EventCard extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             '到期待处理',
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.error,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+        if (isInvestmentContribution &&
+            event.status == CashFlowStatus.confirmed) ...[
+          const SizedBox(height: 4),
+          Text(
+            '旧数据待核对 · 尚未计入当前现金',
             style: TextStyle(
               color: Theme.of(context).colorScheme.error,
               fontWeight: FontWeight.w600,
@@ -702,12 +877,21 @@ class _EventCard extends StatelessWidget {
       children: [
         _AmountText(event.effectiveAmount),
         if (event.status != CashFlowStatus.settled)
-          TextButton(
-            key: ValueKey('confirm-${event.id}'),
-            onPressed: onConfirm,
-            child: const Text('确认'),
-          ),
-        if (event.status != CashFlowStatus.settled)
+          if (isInvestmentContribution)
+            FilledButton.tonal(
+              key: ValueKey('complete-investment-${event.id}'),
+              onPressed: onConfirm,
+              child: Text(
+                event.status == CashFlowStatus.confirmed ? '核对并完成' : '确认投资',
+              ),
+            )
+          else
+            TextButton(
+              key: ValueKey('confirm-${event.id}'),
+              onPressed: onConfirm,
+              child: const Text('确认'),
+            ),
+        if (event.status != CashFlowStatus.settled && !isInvestmentContribution)
           FilledButton.tonal(
             key: ValueKey('settle-${event.id}'),
             onPressed: onSettle,
@@ -722,7 +906,12 @@ class _EventCard extends StatelessWidget {
           ),
         IconButton(
           key: ValueKey('edit-event-${event.id}'),
-          tooltip: event.status == CashFlowStatus.settled ? '编辑已结算事件' : '编辑事件',
+          tooltip:
+              isInvestmentContribution && event.status == CashFlowStatus.settled
+              ? '修正实际投资金额'
+              : event.status == CashFlowStatus.settled
+              ? '编辑已结算事件'
+              : '编辑事件',
           onPressed: onEdit,
           icon: const Icon(Icons.edit_outlined),
         ),
@@ -785,8 +974,8 @@ class _InvestmentsPage extends StatelessWidget {
       child: Column(
         children: [
           _PageHeader(
-            title: '投资回流',
-            subtitle: '可长期持有或设置回流计划；到期不会自动结算。',
+            title: '投资与回流',
+            subtitle: '支持单次投资和定投计划；确认投资时会立即结算并更新现金。',
             actionLabel: '新增投资',
             actionIcon: Icons.add,
             onAction: () => _addInvestment(context),
@@ -796,7 +985,7 @@ class _InvestmentsPage extends StatelessWidget {
                 ? const _EmptyState(
                     icon: Icons.savings_outlined,
                     title: '还没有投资记录',
-                    message: '新增投资会记录本金支出，回流计划可以稍后设置。',
+                    message: '可以记录单次投资，或设置周期性定投计划。',
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -804,7 +993,7 @@ class _InvestmentsPage extends StatelessWidget {
                     gridDelegate:
                         const SliverGridDelegateWithMaxCrossAxisExtent(
                           maxCrossAxisExtent: 520,
-                          mainAxisExtent: 250,
+                          mainAxisExtent: 400,
                           mainAxisSpacing: 12,
                           crossAxisSpacing: 12,
                         ),
@@ -818,6 +1007,10 @@ class _InvestmentsPage extends StatelessWidget {
                       return _InvestmentCard(
                         investment: investment,
                         returnStatus: returnEvent?.status,
+                        onPlanEdit: () =>
+                            _editInvestmentPlan(context, investment),
+                        onPlanStop: () =>
+                            _stopInvestmentPlan(context, investment),
                         onUpdate: () => _updateInvestment(context, investment),
                         onRecord: () => _recordReturn(context, investment),
                       );
@@ -841,7 +1034,14 @@ class _InvestmentsPage extends StatelessWidget {
           investmentDate: draft.investmentDate,
           expectedReturn: draft.expectedReturn,
           expectedReturnDate: draft.returnDate,
+          frequency: draft.frequency,
+          endDate: draft.endDate,
+          tradingDaysOnly: draft.tradingDaysOnly,
+          reserveDays: draft.reserveDays,
+          autoConfirm: draft.autoConfirm,
         ),
+        through: draft.investmentDate.add(const Duration(days: 366)),
+        asOf: today,
       );
       onChanged();
     });
@@ -858,6 +1058,38 @@ class _InvestmentsPage extends StatelessWidget {
         investmentId: investment.id,
         expectedAmount: draft.amount,
         expectedDate: draft.date,
+      );
+      onChanged();
+    });
+  }
+
+  Future<void> _editInvestmentPlan(
+    BuildContext context,
+    Investment investment,
+  ) async {
+    final draft = await _showInvestmentDialog(
+      context,
+      today,
+      initial: investment,
+    );
+    if (draft == null || !context.mounted) return;
+    _runAction(context, () {
+      service.updateInvestmentPlan(
+        Investment(
+          id: investment.id,
+          name: draft.name,
+          principal: draft.principal,
+          investmentDate: draft.investmentDate,
+          frequency: draft.frequency,
+          endDate: draft.endDate,
+          tradingDaysOnly: draft.tradingDaysOnly,
+          reserveDays: draft.reserveDays,
+          autoConfirm: draft.autoConfirm,
+          generationStartDate: draft.changeDate,
+        ),
+        from: draft.changeDate,
+        through: today.add(const Duration(days: 366)),
+        asOf: today,
       );
       onChanged();
     });
@@ -881,18 +1113,61 @@ class _InvestmentsPage extends StatelessWidget {
       onChanged();
     });
   }
+
+  Future<void> _stopInvestmentPlan(
+    BuildContext context,
+    Investment investment,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('停止定投计划？'),
+        content: Text(
+          '将停止“${investment.name}”，并移除今天起尚未确认的预估期次。'
+          '过去、已确认、已结算及历史记录会保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-stop-investment-plan'),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认停止'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    _runAction(context, () {
+      service.stopInvestmentPlan(investment.id, from: today);
+      onChanged();
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已停止定投计划“${investment.name}”。')));
+    });
+  }
 }
 
 class _InvestmentCard extends StatelessWidget {
   const _InvestmentCard({
     required this.investment,
     required this.returnStatus,
+    required this.onPlanEdit,
+    required this.onPlanStop,
     required this.onUpdate,
     required this.onRecord,
   });
 
   final Investment investment;
   final CashFlowStatus? returnStatus;
+  final VoidCallback onPlanEdit;
+  final VoidCallback onPlanStop;
   final VoidCallback onUpdate;
   final VoidCallback onRecord;
 
@@ -912,16 +1187,64 @@ class _InvestmentCard extends StatelessWidget {
                     style: Theme.of(context).textTheme.titleLarge,
                   ),
                 ),
-                if (returnStatus == null)
+                if (investment.isRecurring && investment.isActive)
+                  IconButton(
+                    key: ValueKey('edit-investment-plan-${investment.id}'),
+                    tooltip: '修改定投计划',
+                    onPressed: onPlanEdit,
+                    icon: const Icon(Icons.edit_outlined),
+                  ),
+                if (investment.isRecurring)
+                  Chip(label: Text(investment.isActive ? '定投计划' : '已停止'))
+                else if (returnStatus == null)
                   const Chip(label: Text('未安排回流'))
                 else
                   _StatusChip(status: returnStatus!),
               ],
             ),
             const SizedBox(height: 18),
-            _LabelValue(label: '投入本金', value: investment.principal.format()),
+            _LabelValue(
+              label: investment.isRecurring ? '每期金额' : '投入本金',
+              value: investment.principal.format(),
+            ),
             const SizedBox(height: 8),
-            if (investment.hasReturnPlan) ...[
+            if (investment.isRecurring) ...[
+              _LabelValue(
+                label: '定投频率',
+                value: investment.tradingDaysOnly
+                    ? '每日（仅中国交易日）'
+                    : _investmentFrequencyText(investment.frequency),
+              ),
+              if (investment.tradingDaysOnly) ...[
+                const SizedBox(height: 6),
+                Text(
+                  '已公布年份按交易所休市日历；未公布年份按周一至周五预估。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 8),
+              _LabelValue(
+                label: '资金预留',
+                value: _investmentReservePeriodText(investment.reserveDays),
+              ),
+              const SizedBox(height: 8),
+              _LabelValue(
+                label: '确认方式',
+                value: investment.autoConfirm ? '到期自动完成' : '手动确认完成',
+              ),
+              const SizedBox(height: 8),
+              _LabelValue(
+                label: '首次执行',
+                value: _formatDate(investment.investmentDate),
+              ),
+              if (investment.endDate != null) ...[
+                const SizedBox(height: 8),
+                _LabelValue(
+                  label: '结束日期',
+                  value: _formatDate(investment.endDate!),
+                ),
+              ],
+            ] else if (investment.hasReturnPlan) ...[
               _LabelValue(
                 label: '预期回流',
                 value: investment.expectedReturn!.format(),
@@ -934,7 +1257,20 @@ class _InvestmentCard extends StatelessWidget {
             ] else
               const Text('长期持有，不计入未来现金流预测。'),
             const Spacer(),
-            if (returnStatus == null)
+            if (investment.isRecurring && investment.isActive)
+              Align(
+                alignment: Alignment.centerRight,
+                child: OutlinedButton.icon(
+                  key: ValueKey('stop-investment-plan-${investment.id}'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Theme.of(context).colorScheme.error,
+                  ),
+                  onPressed: onPlanStop,
+                  icon: const Icon(Icons.stop_circle_outlined),
+                  label: const Text('停止定投'),
+                ),
+              )
+            else if (!investment.isRecurring && returnStatus == null)
               Align(
                 alignment: Alignment.centerRight,
                 child: FilledButton.tonal(
@@ -942,7 +1278,8 @@ class _InvestmentCard extends StatelessWidget {
                   child: const Text('设置回流计划'),
                 ),
               )
-            else if (returnStatus != CashFlowStatus.settled)
+            else if (!investment.isRecurring &&
+                returnStatus != CashFlowStatus.settled)
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
@@ -1050,6 +1387,13 @@ class _SettingsPage extends StatelessWidget {
                               onPressed: () => _editIncome(context, income),
                               icon: const Icon(Icons.edit_outlined),
                             ),
+                            IconButton(
+                              key: ValueKey('delete-income-${income.id}'),
+                              tooltip: '删除周期收入',
+                              color: Theme.of(context).colorScheme.error,
+                              onPressed: () => _deleteIncome(context, income),
+                              icon: const Icon(Icons.delete_outline),
+                            ),
                           ],
                         ),
                       ),
@@ -1126,6 +1470,13 @@ class _SettingsPage extends StatelessWidget {
                                     ),
                               icon: const Icon(Icons.price_change_outlined),
                             ),
+                            IconButton(
+                              key: ValueKey('delete-card-${card.id}'),
+                              tooltip: '删除信用卡及未来账单',
+                              color: Theme.of(context).colorScheme.error,
+                              onPressed: () => _deleteCreditCard(context, card),
+                              icon: const Icon(Icons.delete_outline),
+                            ),
                           ],
                         ),
                       ),
@@ -1147,6 +1498,34 @@ class _SettingsPage extends StatelessWidget {
               leading: Icon(Icons.storage_outlined),
               title: Text('本地优先存储'),
               subtitle: Text('数据保存在本机 SQLite 中，不需要联网。'),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '数据初始化',
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(color: Theme.of(context).colorScheme.error),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text('永久清空当前现金、收入、信用卡、投资、现金事件、提醒、入账记录和历史版本。数据库结构会保留。'),
+                  const SizedBox(height: 16),
+                  OutlinedButton.icon(
+                    key: const ValueKey('reset-all-data'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.error,
+                    ),
+                    onPressed: () => _clearAllData(context),
+                    icon: const Icon(Icons.delete_forever_outlined),
+                    label: const Text('初始化所有数据'),
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -1212,19 +1591,41 @@ class _SettingsPage extends StatelessWidget {
     });
   }
 
+  Future<void> _deleteIncome(BuildContext context, IncomeSource income) async {
+    final confirmed = await _showDeletionConfirmation(
+      context,
+      title: '删除周期收入？',
+      message:
+          '将停止“${income.name}”后续生成，并删除今天起尚未确认的预估收入。'
+          '已确认、已结算和历史记录会保留。',
+      confirmKey: const ValueKey('confirm-delete-income'),
+    );
+    if (confirmed != true || !context.mounted) return;
+    _runAction(context, () {
+      service.deleteIncome(income.id, from: today);
+      onChanged();
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已删除周期收入“${income.name}”及未来预估。')));
+    });
+  }
+
   Future<void> _addCreditCard(BuildContext context) async {
     final draft = await _showCreditCardDialog(context, today);
     if (draft == null || !context.mounted) return;
     _runAction(context, () {
+      final card = CreditCard(
+        id: _newId('card'),
+        name: draft.name,
+        statementDay: draft.statementDay,
+        paymentDay: draft.paymentDay,
+        defaultExpectedBill: draft.expectedBill,
+      );
       service.addCreditCard(
-        CreditCard(
-          id: _newId('card'),
-          name: draft.name,
-          statementDay: draft.statementDay,
-          paymentDay: draft.paymentDay,
-          defaultExpectedBill: draft.expectedBill,
-        ),
+        card,
         from: today,
+        currentBillAmount: draft.currentBillAmount,
+        currentBillPaid: draft.currentBillPaid,
       );
       onChanged();
     });
@@ -1247,6 +1648,52 @@ class _SettingsPage extends StatelessWidget {
       onChanged();
     });
   }
+
+  Future<void> _deleteCreditCard(BuildContext context, CreditCard card) async {
+    final confirmed = await _showDeletionConfirmation(
+      context,
+      title: '删除信用卡？',
+      message:
+          '将停止“${card.name}”后续生成，并删除尚未出账的预估还款事件。'
+          '当前已出账账单、已确认、已结算和历史记录会保留。',
+      confirmKey: const ValueKey('confirm-delete-card'),
+    );
+    if (confirmed != true || !context.mounted) return;
+    _runAction(context, () {
+      service.deleteCreditCard(card.id, from: today);
+      onChanged();
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已删除信用卡“${card.name}”及未来预估。')));
+    });
+  }
+
+  Future<bool?> _showDeletionConfirmation(
+    BuildContext context, {
+    required String title,
+    required String message,
+    required Key confirmKey,
+  }) => showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text(title),
+      content: Text(message),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: confirmKey,
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(context).colorScheme.error,
+            foregroundColor: Theme.of(context).colorScheme.onError,
+          ),
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('确认删除'),
+        ),
+      ],
+    ),
+  );
 
   Future<void> _correctCreditCardPayment(
     BuildContext context,
@@ -1271,6 +1718,63 @@ class _SettingsPage extends StatelessWidget {
     _runAction(context, () {
       service.scheduleCreditCardStatement(card, card.nextStatementDate(today));
       onChanged();
+    });
+  }
+
+  Future<void> _clearAllData(BuildContext context) async {
+    var confirmation = '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('初始化所有数据？'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('此操作不可恢复。所有本地业务数据都会被永久删除。'),
+                const SizedBox(height: 16),
+                const Text('请输入“初始化”以确认：'),
+                const SizedBox(height: 8),
+                TextField(
+                  key: const ValueKey('reset-confirmation-input'),
+                  autofocus: true,
+                  decoration: const InputDecoration(hintText: '初始化'),
+                  onChanged: (value) =>
+                      setDialogState(() => confirmation = value),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('confirm-reset-all-data'),
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
+              onPressed: confirmation == '初始化'
+                  ? () => Navigator.pop(dialogContext, true)
+                  : null,
+              child: const Text('永久删除并初始化'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+
+    _runAction(context, () {
+      service.clearAllData();
+      onChanged();
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('所有数据已初始化。')));
     });
   }
 }
@@ -1341,12 +1845,14 @@ class _MetricCard extends StatelessWidget {
     required this.value,
     required this.icon,
     this.detail,
+    this.valueKey,
   });
 
   final String label;
   final String value;
   final IconData icon;
   final String? detail;
+  final Key? valueKey;
 
   @override
   Widget build(BuildContext context) {
@@ -1364,7 +1870,11 @@ class _MetricCard extends StatelessWidget {
                 children: [
                   Text(label, style: Theme.of(context).textTheme.labelLarge),
                   const SizedBox(height: 4),
-                  Text(value, style: Theme.of(context).textTheme.titleLarge),
+                  Text(
+                    value,
+                    key: valueKey,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
                   if (detail != null) Text(detail!),
                 ],
               ),
@@ -1376,23 +1886,195 @@ class _MetricCard extends StatelessWidget {
   }
 }
 
+class _ReminderActionTile extends StatelessWidget {
+  const _ReminderActionTile({
+    required this.reminder,
+    required this.event,
+    required this.isCreditCard,
+    required this.isInvestmentContribution,
+    required this.today,
+    required this.onResolve,
+  });
+
+  final Reminder reminder;
+  final CashFlowEvent event;
+  final bool isCreditCard;
+  final bool isInvestmentContribution;
+  final DateTime today;
+  final VoidCallback onResolve;
+
+  @override
+  Widget build(BuildContext context) {
+    final overdueDays = dateOnly(today).difference(reminder.dueDate).inDays;
+    final dueText = overdueDays == 0 ? '今天到期' : '已逾期 $overdueDays 天';
+    final displayName = _eventDisplayName(event);
+    final subject = isCreditCard && displayName.endsWith(' 还款')
+        ? displayName.substring(0, displayName.length - 3)
+        : displayName;
+    final title = isInvestmentContribution
+        ? event.status == CashFlowStatus.confirmed
+              ? '旧版投资待核对：$displayName'
+              : '待确认投资：$displayName'
+        : isCreditCard
+        ? event.status == CashFlowStatus.estimated
+              ? '待确认 $subject 账单金额'
+              : '待确认 $subject 是否已实际扣款'
+        : event.status == CashFlowStatus.estimated
+        ? '待确认 $displayName 金额'
+        : '待确认 $displayName 是否已实际发生';
+    final actionLabel = isInvestmentContribution
+        ? event.status == CashFlowStatus.confirmed
+              ? '核对并完成'
+              : '确认投资'
+        : isCreditCard
+        ? event.status == CashFlowStatus.estimated
+              ? '确认账单'
+              : '确认已还款'
+        : event.status == CashFlowStatus.estimated
+        ? '确认金额'
+        : event.effectiveAmount.minorUnits >= 0
+        ? '确认到账'
+        : '确认已支付';
+    final info = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          Icons.notification_important_outlined,
+          color: Theme.of(context).colorScheme.error,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 4),
+              Text(
+                '$dueText · 应处理日 ${_formatDate(reminder.dueDate)}'
+                ' · ${_statusText(event.status)} ${event.effectiveAmount.format()}',
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final action = FilledButton.tonal(
+      key: ValueKey('resolve-reminder-${reminder.id}'),
+      onPressed: onResolve,
+      child: Text(actionLabel),
+    );
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 560) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                info,
+                const SizedBox(height: 12),
+                Align(alignment: Alignment.centerRight, child: action),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: info),
+              const SizedBox(width: 16),
+              action,
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _CashBalanceChart extends StatefulWidget {
   const _CashBalanceChart({
     required this.forecast,
     required this.from,
     required this.through,
     required this.returnSchedule,
+    required this.investmentReserve,
     required this.events,
+    required this.investmentEventIds,
+    required this.onSelectionChanged,
   });
 
   final CashFlowForecast forecast;
   final DateTime from;
   final DateTime through;
   final List<LiquidityRequirement> returnSchedule;
+  final Money investmentReserve;
   final List<CashFlowEvent> events;
+  final Set<String> investmentEventIds;
+  final ValueChanged<BalancePoint?> onSelectionChanged;
 
   @override
   State<_CashBalanceChart> createState() => _CashBalanceChartState();
+}
+
+class _CashChartLegend extends StatelessWidget {
+  const _CashChartLegend();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      label: '图例：预计余额、回流节点、现金事件、当前选择',
+      child: Wrap(
+        spacing: 16,
+        runSpacing: 6,
+        children: [
+          _ChartLegendItem(
+            marker: Container(width: 18, height: 3, color: colors.primary),
+            label: '预计余额',
+          ),
+          _ChartLegendItem(
+            marker: Icon(
+              Icons.change_history,
+              size: 15,
+              color: colors.tertiary,
+            ),
+            label: '回流节点',
+          ),
+          _ChartLegendItem(
+            marker: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.circle, size: 9, color: Colors.green.shade700),
+                const SizedBox(width: 2),
+                Icon(Icons.circle, size: 9, color: colors.error),
+              ],
+            ),
+            label: '现金事件',
+          ),
+          _ChartLegendItem(
+            marker: Container(width: 2, height: 15, color: colors.primary),
+            label: '当前选择',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ChartLegendItem extends StatelessWidget {
+  const _ChartLegendItem({required this.marker, required this.label});
+
+  final Widget marker;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      SizedBox(width: 20, height: 16, child: Center(child: marker)),
+      const SizedBox(width: 4),
+      Text(label, style: Theme.of(context).textTheme.labelSmall),
+    ],
+  );
 }
 
 class _CashBalanceChartState extends State<_CashBalanceChart> {
@@ -1406,18 +2088,45 @@ class _CashBalanceChartState extends State<_CashBalanceChart> {
     final nextRequirement = selected == null
         ? null
         : _nextRequirement(widget.returnSchedule, selected.date);
+    final deploymentAssumption = widget.investmentReserve.minorUnits == 0
+        ? '若在选中日期投入全部预计现金'
+        : '若在选中日期投入预留后的可投入现金';
     final selectedEvents = selected == null
         ? const <CashFlowEvent>[]
         : widget.events
               .where((event) => dateOnly(event.effectiveDate) == selected.date)
               .toList(growable: false);
+    final selectedInvestmentEvents = selectedEvents
+        .where((event) => widget.investmentEventIds.contains(event.id))
+        .toList(growable: false);
+    final selectedCashEvents = selectedEvents
+        .where((event) => !widget.investmentEventIds.contains(event.id))
+        .toList(growable: false);
+    var investmentOutflow = Money.zero;
+    var investmentInflow = Money.zero;
+    for (final event in selectedInvestmentEvents) {
+      final amount = event.effectiveAmount;
+      if (amount.minorUnits < 0) {
+        investmentOutflow += amount;
+      } else if (amount.minorUnits > 0) {
+        investmentInflow += amount;
+      }
+    }
+    final selectedEventSemantics = [
+      if (investmentOutflow != Money.zero)
+        '投资投入合计${_signedMoney(investmentOutflow)}',
+      if (investmentInflow != Money.zero)
+        '投资回流合计${_signedMoney(investmentInflow)}',
+      if (selectedCashEvents.isNotEmpty)
+        '现金事件：${selectedCashEvents.map((event) => '${_eventDisplayName(event)}${_signedMoney(event.effectiveAmount)}').join('、')}',
+    ].join('，');
     return Semantics(
       label: selected == null
           ? '${_formatDate(widget.from)} 至 ${_formatDate(widget.through)}预计现金余额，'
                 '最低 ${widget.forecast.minimumBalance.format()}'
           : '${_formatDate(selected.date)}预计余额${selected.balance.format()}'
-                '${selectedEvents.isEmpty ? '' : '，现金变化：${selectedEvents.map((event) => event.name).join('、')}'}'
-                '${nextRequirement == null ? '，之后无需回流' : '，${_returnDeadlineText(selected.date, nextRequirement)}'}',
+                '${selectedEventSemantics.isEmpty ? '' : '，现金变化：$selectedEventSemantics'}'
+                '${nextRequirement == null ? '，$deploymentAssumption，至${_formatDate(widget.through)}无需回流' : '，$deploymentAssumption，${_returnDeadlineText(selected.date, nextRequirement)}'}',
       liveRegion: selected != null,
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -1432,7 +2141,7 @@ class _CashBalanceChartState extends State<_CashBalanceChart> {
           return MouseRegion(
             cursor: SystemMouseCursors.precise,
             onHover: (event) => _selectAt(event.localPosition, size),
-            onExit: (_) => setState(() => _selectedIndex = null),
+            onExit: (_) => _clearSelection(),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapDown: (details) => _selectAt(details.localPosition, size),
@@ -1488,18 +2197,68 @@ class _CashBalanceChartState extends State<_CashBalanceChart> {
                                         .textTheme
                                         .labelLarge,
                                   ),
-                                  if (selectedEvents.isNotEmpty) ...[
+                                  if (investmentOutflow != Money.zero ||
+                                      investmentInflow != Money.zero) ...[
                                     const Divider(height: 10),
-                                    for (final event in selectedEvents.take(3))
+                                    Text(
+                                      '投资变化',
+                                      key: const ValueKey(
+                                        'cash-tooltip-investment-title',
+                                      ),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                    if (investmentOutflow != Money.zero)
                                       Text(
-                                        '${event.name}  ${event.effectiveAmount.format()}',
+                                        '投入合计  ${_signedMoney(investmentOutflow)}',
+                                        key: const ValueKey(
+                                          'cash-tooltip-investment-outflow',
+                                        ),
                                         style: Theme.of(context)
                                             .textTheme
                                             .labelSmall,
                                       ),
-                                    if (selectedEvents.length > 3)
+                                    if (investmentInflow != Money.zero)
                                       Text(
-                                        '另有 ${selectedEvents.length - 3} 项现金事件',
+                                        '回流合计  ${_signedMoney(investmentInflow)}',
+                                        key: const ValueKey(
+                                          'cash-tooltip-investment-inflow',
+                                        ),
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall,
+                                      ),
+                                  ],
+                                  if (selectedCashEvents.isNotEmpty) ...[
+                                    const Divider(height: 10),
+                                    Text(
+                                      '现金事件',
+                                      key: const ValueKey(
+                                        'cash-tooltip-events-title',
+                                      ),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                    for (final event in selectedCashEvents.take(
+                                      3,
+                                    ))
+                                      Text(
+                                        '${_eventDisplayName(event)}  ${_signedMoney(event.effectiveAmount)}',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall,
+                                      ),
+                                    if (selectedCashEvents.length > 3)
+                                      Text(
+                                        '另有 ${selectedCashEvents.length - 3} 项现金事件',
                                         style: Theme.of(context)
                                             .textTheme
                                             .labelSmall,
@@ -1508,22 +2267,14 @@ class _CashBalanceChartState extends State<_CashBalanceChart> {
                                   const SizedBox(height: 3),
                                   Text(
                                     nextRequirement == null
-                                        ? '此后无资金回流要求'
-                                        : _returnDeadlineText(
-                                            selected.date,
-                                            nextRequirement,
-                                          ),
+                                        ? '$deploymentAssumption：'
+                                              '至 ${_formatDate(widget.through)} 无需回流'
+                                        : '$deploymentAssumption：'
+                                              '${_returnDeadlineText(selected.date, nextRequirement)}',
                                     style: Theme.of(context)
                                         .textTheme
                                         .labelSmall,
                                   ),
-                                  if (nextRequirement != null)
-                                    Text(
-                                      '截至节点累计 ${nextRequirement.cumulativeReturn.format()}',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelSmall,
-                                    ),
                                 ],
                               ),
                             ),
@@ -1547,7 +2298,15 @@ class _CashBalanceChartState extends State<_CashBalanceChart> {
       widget.forecast.points.length,
       size,
     );
-    if (index != _selectedIndex) setState(() => _selectedIndex = index);
+    if (index == _selectedIndex) return;
+    setState(() => _selectedIndex = index);
+    widget.onSelectionChanged(widget.forecast.points[index]);
+  }
+
+  void _clearSelection() {
+    if (_selectedIndex == null) return;
+    setState(() => _selectedIndex = null);
+    widget.onSelectionChanged(null);
   }
 }
 
@@ -1599,9 +2358,9 @@ class _CashBalanceChartPainter extends CustomPainter {
       );
       final x = xFor(index);
       final markerPaint = Paint()
-        ..color = colorScheme.tertiary
+        ..color = colorScheme.tertiary.withValues(alpha: 0.9)
         ..strokeWidth = 1.5;
-      canvas.drawLine(Offset(x, plot.top), Offset(x, plot.bottom), markerPaint);
+      _drawDashedVerticalLine(canvas, x, plot.top, plot.bottom, markerPaint);
       final marker = Path()
         ..moveTo(x - 5, plot.top)
         ..lineTo(x + 5, plot.top)
@@ -1611,7 +2370,7 @@ class _CashBalanceChartPainter extends CustomPainter {
     }
 
     final gridPaint = Paint()
-      ..color = colorScheme.outlineVariant.withValues(alpha: 0.7)
+      ..color = colorScheme.outlineVariant.withValues(alpha: 0.4)
       ..strokeWidth = 1;
     for (var index = 0; index <= 4; index++) {
       final y = plot.top + plot.height * index / 4;
@@ -1690,10 +2449,22 @@ class _CashBalanceChartPainter extends CustomPainter {
       (point) => point.date == forecast.minimumBalanceDate,
     );
     if (minimumIndex >= 0) {
+      final minimumX = xFor(minimumIndex);
+      final minimumY = yFor(balances[minimumIndex]);
       canvas.drawCircle(
-        Offset(xFor(minimumIndex), yFor(balances[minimumIndex])),
+        Offset(minimumX, minimumY),
         4.5,
         Paint()..color = colorScheme.error,
+      );
+      _paintChartText(
+        canvas,
+        '最低 ${_compactMoney(Money(balances[minimumIndex]))}',
+        Offset(
+          (minimumX + 7).clamp(plot.left, plot.right - 70),
+          (minimumY - 18).clamp(plot.top, plot.bottom - 14),
+        ),
+        colorScheme.error,
+        maxWidth: 70,
       );
     }
 
@@ -1708,7 +2479,7 @@ class _CashBalanceChartPainter extends CustomPainter {
       canvas.drawLine(
         Offset(x, plot.top),
         Offset(x, plot.bottom),
-        gridPaint..color = colorScheme.outlineVariant.withValues(alpha: 0.35),
+        gridPaint..color = colorScheme.outlineVariant.withValues(alpha: 0.18),
       );
       final label = _shortDate(forecast.points[index].date);
       final painter = _chartTextPainter(label, colorScheme.onSurfaceVariant)
@@ -1745,6 +2516,18 @@ class _CashBalanceChartPainter extends CustomPainter {
       oldDelegate.events != events;
 }
 
+void _drawDashedVerticalLine(
+  Canvas canvas,
+  double x,
+  double top,
+  double bottom,
+  Paint paint,
+) {
+  for (var y = top; y < bottom; y += 8) {
+    canvas.drawLine(Offset(x, y), Offset(x, math.min(y + 4, bottom)), paint);
+  }
+}
+
 class _CashChangeLegend extends StatelessWidget {
   const _CashChangeLegend({required this.events});
 
@@ -1755,8 +2538,6 @@ class _CashChangeLegend extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('现金变化节点', style: Theme.of(context).textTheme.titleSmall),
-        const SizedBox(height: 6),
         if (events.isEmpty)
           const Text('未来 90 天没有预估或已确认的现金事件。')
         else
@@ -1778,7 +2559,7 @@ class _CashChangeLegend extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '${_formatDate(event.effectiveDate)} · ${event.name} · ${_statusText(event.status)}',
+                      '${_formatDate(event.effectiveDate)} · ${_eventDisplayName(event)} · ${_statusText(event.status)}',
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1786,43 +2567,6 @@ class _CashChangeLegend extends StatelessWidget {
                 ],
               ),
             ),
-      ],
-    );
-  }
-}
-
-class _ReturnRequirementSummary extends StatelessWidget {
-  const _ReturnRequirementSummary({
-    required this.from,
-    required this.requirements,
-  });
-
-  final DateTime from;
-  final List<LiquidityRequirement> requirements;
-
-  @override
-  Widget build(BuildContext context) {
-    final next = _nextRequirement(requirements, from);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(
-          next == null ? Icons.check_circle_outline : Icons.flag_outlined,
-          size: 20,
-          color: next == null
-              ? Theme.of(context).colorScheme.primary
-              : Theme.of(context).colorScheme.tertiary,
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            next == null
-                ? '若将当前现金全部投入，未来 90 天无需安排资金回流。'
-                : '若将当前现金全部投入：${_returnDeadlineText(from, next)}；'
-                      '截至 ${_formatDate(next.date)} 累计需回流 ${next.cumulativeReturn.format()}。',
-            key: const ValueKey('cash-chart-return-summary'),
-          ),
-        ),
       ],
     );
   }
@@ -1844,6 +2588,36 @@ String _returnDeadlineText(DateTime from, LiquidityRequirement requirement) {
   return '$deadline需回流 ${requirement.incrementalReturn.format()}';
 }
 
+String _temporaryInvestmentDetail(
+  DateTime from,
+  DateTime through,
+  LiquidityRequirement? nextRequirement,
+) {
+  if (nextRequirement == null) {
+    return '至 ${_formatDate(through)} 无需安排回流';
+  }
+  final days = nextRequirement.date.difference(dateOnly(from)).inDays;
+  final duration = days == 0 ? '仅可投入至今天' : '可投入 $days 天';
+  return '$duration · ${_formatDate(nextRequirement.date)} 前需回流 '
+      '${nextRequirement.incrementalReturn.format()}';
+}
+
+String _reservedInvestmentDetail(
+  Money reserve,
+  DateTime from,
+  DateTime through,
+  LiquidityRequirement? nextRequirement,
+) {
+  final temporaryDetail = _temporaryInvestmentDetail(
+    from,
+    through,
+    nextRequirement,
+  );
+  return reserve.minorUnits == 0
+      ? temporaryDetail
+      : '已预留定投 ${reserve.format()} · $temporaryDetail';
+}
+
 Rect _chartPlot(Size size) =>
     Rect.fromLTRB(76, 12, size.width - 12, size.height - 34);
 
@@ -1860,6 +2634,9 @@ int _chartIndexAt(double x, int pointCount, Size size) {
   final ratio = ((x - plot.left) / plot.width).clamp(0.0, 1.0);
   return (ratio * (pointCount - 1)).round();
 }
+
+String _signedMoney(Money amount) =>
+    amount.minorUnits > 0 ? '+${amount.format()}' : amount.format();
 
 String _compactMoney(Money amount) {
   final absolute = amount.minorUnits.abs();
@@ -1890,7 +2667,7 @@ void _paintChartText(
 }
 
 class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({required this.title, required this.count});
+  const _SectionTitle({super.key, required this.title, required this.count});
 
   final String title;
   final int count;
@@ -2011,7 +2788,7 @@ Future<_EventDraft?> _showEventDialog(
   CashFlowEvent? initial,
 }) async {
   final formKey = GlobalKey<FormState>();
-  var name = initial?.name ?? '';
+  var name = initial == null ? '' : _eventDisplayName(initial);
   var amount = initial == null ? '' : _decimalText(initial.effectiveAmount);
   var date = initial?.effectiveDate ?? initialDate;
   final result = await showDialog<_EventDraft>(
@@ -2184,6 +2961,7 @@ Future<void> _showEventHistory(
 
 class _DateField extends StatelessWidget {
   const _DateField({
+    super.key,
     required this.label,
     required this.date,
     required this.onChanged,
@@ -2231,20 +3009,32 @@ class _EventDraft {
 
 Future<_InvestmentDraft?> _showInvestmentDialog(
   BuildContext context,
-  DateTime today,
-) async {
+  DateTime today, {
+  Investment? initial,
+}) async {
   final formKey = GlobalKey<FormState>();
-  var name = '';
-  var principal = '';
-  var expectedReturn = '';
-  var hasReturnPlan = false;
-  var investmentDate = today;
-  var returnDate = today.add(const Duration(days: 30));
+  var name = initial?.name ?? '';
+  var principal = initial == null ? '' : _decimalText(initial.principal);
+  var expectedReturn = initial?.expectedReturn == null
+      ? ''
+      : _decimalText(initial!.expectedReturn!);
+  var isRecurring = initial?.isRecurring ?? false;
+  var frequency = initial?.frequency ?? InvestmentFrequency.monthly;
+  var tradingDaysOnly = initial?.tradingDaysOnly ?? false;
+  var reserveDays = initial?.reserveDays ?? 14;
+  var autoConfirm = initial?.autoConfirm ?? false;
+  var hasEndDate = initial?.endDate != null;
+  var hasReturnPlan = initial?.hasReturnPlan ?? false;
+  var investmentDate = initial?.investmentDate ?? today;
+  var endDate = initial?.endDate ?? today.add(const Duration(days: 366));
+  var returnDate =
+      initial?.expectedReturnDate ?? today.add(const Duration(days: 30));
+  var changeDate = today;
   final result = await showDialog<_InvestmentDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
-        title: const Text('新增投资'),
+        title: Text(initial == null ? '新增投资' : '修改定投计划'),
         content: SizedBox(
           width: 440,
           child: SingleChildScrollView(
@@ -2255,15 +3045,46 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                 children: [
                   TextFormField(
                     key: const ValueKey('investment-name'),
+                    initialValue: name,
                     autofocus: true,
                     decoration: const InputDecoration(labelText: '名称'),
                     validator: _requiredText,
                     onChanged: (value) => name = value,
                   ),
                   const SizedBox(height: 12),
+                  if (initial == null)
+                    SwitchListTile(
+                      key: const ValueKey('investment-recurring-plan'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('设置定投计划'),
+                      subtitle: const Text('每期投入会作为预估支出进入现金预测。'),
+                      value: isRecurring,
+                      onChanged: (value) => setDialogState(() {
+                        isRecurring = value;
+                        if (value) hasReturnPlan = false;
+                      }),
+                    )
+                  else ...[
+                    const Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text('修改会从指定日期生效；过去已结算金额的差额会同步修正当前现金。'),
+                    ),
+                    const SizedBox(height: 12),
+                    _DateField(
+                      key: const ValueKey('investment-change-date'),
+                      label: '修改生效日期',
+                      date: changeDate,
+                      onChanged: (value) =>
+                          setDialogState(() => changeDate = value),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
                   TextFormField(
                     key: const ValueKey('investment-principal'),
-                    decoration: const InputDecoration(labelText: '投入本金'),
+                    initialValue: principal,
+                    decoration: InputDecoration(
+                      labelText: isRecurring ? '每期投入金额' : '投入本金',
+                    ),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
@@ -2276,22 +3097,106 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                   ),
                   const SizedBox(height: 12),
                   _DateField(
-                    label: '投资日期',
+                    label: isRecurring ? '首次定投日期' : '投资日期',
                     date: investmentDate,
                     onChanged: (value) =>
                         setDialogState(() => investmentDate = value),
                   ),
-                  const SizedBox(height: 12),
-                  SwitchListTile(
-                    key: const ValueKey('investment-return-plan'),
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('设置预期回流计划'),
-                    subtitle: const Text('关闭时按长期持有处理，不计入未来现金流预测。'),
-                    value: hasReturnPlan,
-                    onChanged: (value) =>
-                        setDialogState(() => hasReturnPlan = value),
-                  ),
-                  if (hasReturnPlan) ...[
+                  if (isRecurring) ...[
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<InvestmentFrequency>(
+                      key: const ValueKey('investment-frequency'),
+                      initialValue: frequency,
+                      decoration: const InputDecoration(labelText: '定投频率'),
+                      items: [
+                        for (final value in InvestmentFrequency.values.where(
+                          (value) => value != InvestmentFrequency.once,
+                        ))
+                          DropdownMenuItem(
+                            value: value,
+                            child: Text(_investmentFrequencyText(value)),
+                          ),
+                      ],
+                      onChanged: (value) => setDialogState(() {
+                        frequency = value!;
+                        if (frequency != InvestmentFrequency.daily) {
+                          tradingDaysOnly = false;
+                        }
+                      }),
+                    ),
+                    if (frequency == InvestmentFrequency.daily) ...[
+                      const SizedBox(height: 12),
+                      SwitchListTile(
+                        key: const ValueKey('investment-trading-days-only'),
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('仅在中国交易日定投'),
+                        subtitle: const Text(
+                          '排除周末和交易所已公布的休市日；'
+                          '尚未公布日历的年份按周一至周五预估。',
+                        ),
+                        value: tradingDaysOnly,
+                        onChanged: (value) =>
+                            setDialogState(() => tradingDaysOnly = value),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<int>(
+                      key: const ValueKey('investment-reserve-period'),
+                      initialValue: reserveDays,
+                      decoration: const InputDecoration(
+                        labelText: '定投资金预留周期',
+                        helperText: '周期内的定投资金会预先保留，回流计划按周期合并。',
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: 7, child: Text('1 周')),
+                        DropdownMenuItem(value: 14, child: Text('2 周')),
+                        DropdownMenuItem(value: 30, child: Text('1 个月')),
+                      ],
+                      onChanged: (value) =>
+                          setDialogState(() => reserveDays = value!),
+                    ),
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      key: const ValueKey('investment-auto-confirm'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('到期自动完成投资'),
+                      subtitle: const Text('到达定投日期后按计划金额完成投资，并自动扣减当前现金。'),
+                      value: autoConfirm,
+                      onChanged: (value) =>
+                          setDialogState(() => autoConfirm = value),
+                    ),
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      key: const ValueKey('investment-end-enabled'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('设置结束日期'),
+                      subtitle: const Text('不设置结束日期时，计划将持续定投，直到你手动停止。'),
+                      value: hasEndDate,
+                      onChanged: (value) =>
+                          setDialogState(() => hasEndDate = value),
+                    ),
+                    if (hasEndDate) ...[
+                      const SizedBox(height: 12),
+                      _DateField(
+                        label: '定投结束日期',
+                        date: endDate,
+                        onChanged: (value) =>
+                            setDialogState(() => endDate = value),
+                      ),
+                    ],
+                  ] else ...[
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      key: const ValueKey('investment-return-plan'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('设置预期回流计划'),
+                      subtitle: const Text('关闭时按长期持有处理，不计入未来现金流预测。'),
+                      value: hasReturnPlan,
+                      onChanged: (value) =>
+                          setDialogState(() => hasReturnPlan = value),
+                    ),
+                  ],
+                  if (!isRecurring && hasReturnPlan) ...[
                     const SizedBox(height: 12),
                     TextFormField(
                       decoration: const InputDecoration(labelText: '预期回流金额'),
@@ -2330,6 +3235,14 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                 ).showSnackBar(const SnackBar(content: Text('回流日期不能早于投资日期。')));
                 return;
               }
+              if (isRecurring &&
+                  hasEndDate &&
+                  endDate.isBefore(investmentDate)) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('结束日期不能早于首次定投日期。')),
+                );
+                return;
+              }
               Navigator.pop(
                 context,
                 _InvestmentDraft(
@@ -2340,6 +3253,12 @@ Future<_InvestmentDraft?> _showInvestmentDialog(
                       ? Money.tryParse(expectedReturn)!
                       : null,
                   returnDate: hasReturnPlan ? returnDate : null,
+                  frequency: isRecurring ? frequency : InvestmentFrequency.once,
+                  endDate: isRecurring && hasEndDate ? endDate : null,
+                  tradingDaysOnly: isRecurring && tradingDaysOnly,
+                  reserveDays: reserveDays,
+                  autoConfirm: isRecurring && autoConfirm,
+                  changeDate: changeDate,
                 ),
               );
             },
@@ -2507,6 +3426,12 @@ class _InvestmentDraft {
     required this.investmentDate,
     required this.expectedReturn,
     required this.returnDate,
+    required this.frequency,
+    required this.endDate,
+    required this.tradingDaysOnly,
+    required this.reserveDays,
+    required this.autoConfirm,
+    required this.changeDate,
   });
 
   final String name;
@@ -2514,6 +3439,12 @@ class _InvestmentDraft {
   final DateTime investmentDate;
   final Money? expectedReturn;
   final DateTime? returnDate;
+  final InvestmentFrequency frequency;
+  final DateTime? endDate;
+  final bool tradingDaysOnly;
+  final int reserveDays;
+  final bool autoConfirm;
+  final DateTime changeDate;
 }
 
 class _AmountDateDraft {
@@ -2645,93 +3576,183 @@ Future<_CreditCardDraft?> _showCreditCardDialog(
       : _decimalText(initial.defaultExpectedBill);
   var statementDay = '${initial?.statementDay ?? today.day}';
   var paymentDay = '${initial?.paymentDay ?? 5}';
+  var currentBillAmount = '';
+  bool? currentBillPaid;
   final result = await showDialog<_CreditCardDraft>(
     context: context,
     builder: (context) => StatefulBuilder(
-      builder: (context, setDialogState) => AlertDialog(
-        title: Text(initial == null ? '添加信用卡' : '编辑信用卡'),
-        content: SizedBox(
-          width: 440,
-          child: SingleChildScrollView(
-            child: Form(
-              key: formKey,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextFormField(
-                    key: const ValueKey('card-name'),
-                    initialValue: name,
-                    autofocus: true,
-                    decoration: const InputDecoration(labelText: '信用卡名称'),
-                    validator: _requiredText,
-                    onChanged: (value) => name = value,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const ValueKey('card-expected-bill'),
-                    initialValue: expectedBill,
-                    decoration: const InputDecoration(labelText: '预估账单金额'),
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
+      builder: (context, setDialogState) {
+        final parsedStatementDay = int.tryParse(statementDay);
+        final parsedPaymentDay = int.tryParse(paymentDay);
+        final schedulingCard =
+            initial == null &&
+                parsedStatementDay != null &&
+                parsedStatementDay >= 1 &&
+                parsedStatementDay <= 31 &&
+                parsedPaymentDay != null &&
+                parsedPaymentDay >= 1 &&
+                parsedPaymentDay <= 31
+            ? CreditCard(
+                id: 'draft',
+                name: 'draft',
+                statementDay: parsedStatementDay,
+                paymentDay: parsedPaymentDay,
+                defaultExpectedBill: Money.zero,
+              )
+            : null;
+        final currentStatement = schedulingCard?.latestStatementAwaitingPayment(
+          today,
+        );
+        final currentPaymentDate = currentStatement == null
+            ? null
+            : schedulingCard!.paymentDateForStatement(currentStatement);
+        return AlertDialog(
+          title: Text(initial == null ? '添加信用卡' : '编辑信用卡'),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Form(
+                key: formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(
+                      key: const ValueKey('card-name'),
+                      initialValue: name,
+                      autofocus: true,
+                      decoration: const InputDecoration(labelText: '信用卡名称'),
+                      validator: _requiredText,
+                      onChanged: (value) => name = value,
                     ),
-                    validator: (value) =>
-                        _moneyError(value, allowNegative: false),
-                    onChanged: (value) => expectedBill = value,
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextFormField(
-                          key: const ValueKey('card-statement-day'),
-                          initialValue: statementDay,
-                          decoration: const InputDecoration(labelText: '账单日'),
-                          keyboardType: TextInputType.number,
-                          validator: _dayError,
-                          onChanged: (value) => statementDay = value,
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      key: const ValueKey('card-expected-bill'),
+                      initialValue: expectedBill,
+                      decoration: const InputDecoration(labelText: '预估账单金额'),
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      validator: (value) =>
+                          _moneyError(value, allowNegative: false),
+                      onChanged: (value) => expectedBill = value,
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextFormField(
+                            key: const ValueKey('card-statement-day'),
+                            initialValue: statementDay,
+                            decoration: const InputDecoration(labelText: '账单日'),
+                            keyboardType: TextInputType.number,
+                            validator: _dayError,
+                            onChanged: (value) =>
+                                setDialogState(() => statementDay = value),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: TextFormField(
+                            key: const ValueKey('card-payment-day'),
+                            initialValue: paymentDay,
+                            decoration: const InputDecoration(labelText: '还款日'),
+                            keyboardType: TextInputType.number,
+                            validator: _dayError,
+                            onChanged: (value) =>
+                                setDialogState(() => paymentDay = value),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (currentStatement != null) ...[
+                      const SizedBox(height: 16),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '确认当前账期',
+                          style: Theme.of(context).textTheme.titleMedium,
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: TextFormField(
-                          key: const ValueKey('card-payment-day'),
-                          initialValue: paymentDay,
-                          decoration: const InputDecoration(labelText: '还款日'),
-                          keyboardType: TextInputType.number,
-                          validator: _dayError,
-                          onChanged: (value) => paymentDay = value,
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '${_formatDate(currentStatement)} 已出账，'
+                          '${_formatDate(currentPaymentDate!)} 还款。',
                         ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('card-current-bill'),
+                        initialValue: currentBillAmount,
+                        decoration: const InputDecoration(
+                          labelText: '本期实际账单金额',
+                          helperText: '仅用于本期；以后仍使用上面的预估金额',
+                        ),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        validator: (value) =>
+                            _moneyError(value, allowNegative: false),
+                        onChanged: (value) => currentBillAmount = value,
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<bool>(
+                        key: const ValueKey('card-current-paid'),
+                        initialValue: currentBillPaid,
+                        decoration: const InputDecoration(
+                          labelText: '本期是否已经还款',
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                            value: false,
+                            child: Text('尚未还款（保留为未来扣款）'),
+                          ),
+                          DropdownMenuItem(
+                            value: true,
+                            child: Text('已经还款（立即更新当前现金）'),
+                          ),
+                        ],
+                        validator: (value) =>
+                            value == null ? '请选择本期是否已经还款' : null,
+                        onChanged: (value) => currentBillPaid = value,
                       ),
                     ],
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            key: const ValueKey('save-card'),
-            onPressed: () {
-              if (!formKey.currentState!.validate()) return;
-              Navigator.pop(
-                context,
-                _CreditCardDraft(
-                  name: name.trim(),
-                  expectedBill: Money.tryParse(expectedBill)!,
-                  statementDay: int.parse(statementDay),
-                  paymentDay: int.parse(paymentDay),
-                ),
-              );
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('save-card'),
+              onPressed: () {
+                if (!formKey.currentState!.validate()) return;
+                Navigator.pop(
+                  context,
+                  _CreditCardDraft(
+                    name: name.trim(),
+                    expectedBill: Money.tryParse(expectedBill)!,
+                    statementDay: int.parse(statementDay),
+                    paymentDay: int.parse(paymentDay),
+                    currentBillAmount: currentStatement == null
+                        ? null
+                        : Money.tryParse(currentBillAmount),
+                    currentBillPaid: currentStatement == null
+                        ? null
+                        : currentBillPaid,
+                  ),
+                );
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     ),
   );
   return result;
@@ -2757,12 +3778,16 @@ class _CreditCardDraft {
     required this.expectedBill,
     required this.statementDay,
     required this.paymentDay,
+    required this.currentBillAmount,
+    required this.currentBillPaid,
   });
 
   final String name;
   final Money expectedBill;
   final int statementDay;
   final int paymentDay;
+  final Money? currentBillAmount;
+  final bool? currentBillPaid;
 }
 
 String? _requiredText(String? value) =>
@@ -2806,6 +3831,11 @@ String _decimalText(Money amount) {
 
 String _formatDate(DateTime date) =>
     '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+
+String _eventDisplayName(CashFlowEvent event) =>
+    event.name.trim().toLowerCase() == 'balance adjustment'
+    ? '现金余额调整'
+    : event.name;
 
 String _shortDate(DateTime date) => '${date.month}/${date.day}';
 
@@ -2880,6 +3910,22 @@ String _frequencyText(RecurrenceFrequency frequency) => switch (frequency) {
   RecurrenceFrequency.yearly => '每年',
 };
 
+String _investmentFrequencyText(InvestmentFrequency frequency) =>
+    switch (frequency) {
+      InvestmentFrequency.once => '单次',
+      InvestmentFrequency.daily => '每日',
+      InvestmentFrequency.weekly => '每周',
+      InvestmentFrequency.monthly => '每月',
+      InvestmentFrequency.yearly => '每年',
+    };
+
+String _investmentReservePeriodText(int days) => switch (days) {
+  7 => '1 周',
+  14 => '2 周',
+  30 => '1 个月',
+  _ => '$days 天',
+};
+
 String _actionText(String action) => switch (action) {
   'manual_created' => '手动创建',
   'confirmed' => '确认金额',
@@ -2891,6 +3937,13 @@ String _actionText(String action) => switch (action) {
   'credit_card_settled' => '信用卡还款',
   'credit_card_corrected' => '修正信用卡实际扣款',
   'investment_created' => '创建投资',
+  'investment_plan_generated' => '定投计划生成',
+  'investment_plan_updated' => '修改定投计划',
+  'investment_plan_auto_confirmed' => '旧版定投自动确认',
+  'investment_plan_auto_completed' => '定投到期自动完成',
+  'investment_contribution_completed' => '确认并完成投资',
+  'investment_legacy_confirmation_completed' => '核对并完成旧版投资',
+  'investment_plan_amount_corrected' => '修正定投实际金额',
   'investment_return_updated' => '更新投资回流',
   'investment_return_recorded' => '记录投资到账',
   'balance_adjusted' => '余额校准',

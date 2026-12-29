@@ -9,7 +9,7 @@ class AppDatabase {
 
   factory AppDatabase.inMemory() => AppDatabase._(sqlite3.openInMemory());
 
-  static const schemaVersion = 4;
+  static const schemaVersion = 9;
 
   // ponytail: synchronous access is enough for Phase 3; move database work to
   // an isolate if real-world profiling shows UI jank.
@@ -65,6 +65,11 @@ const _migrations = [
   _version2Schema,
   _version3Schema,
   _version4Schema,
+  _version5Schema,
+  _version6Schema,
+  _version7Schema,
+  _version8Schema,
+  _version9Schema,
 ];
 
 const _version1Schema = [
@@ -222,4 +227,69 @@ const _version4Schema = [
           AND revision.action = 'balance_adjusted'
       )
   ''',
+];
+
+const _version5Schema = [
+  '''
+    ALTER TABLE investments ADD COLUMN frequency TEXT NOT NULL DEFAULT 'once'
+      CHECK (frequency IN ('once', 'weekly', 'monthly', 'yearly'))
+  ''',
+  'ALTER TABLE investments ADD COLUMN end_date TEXT',
+];
+
+const _version6Schema = [
+  '''
+    CREATE TABLE investments_v6 (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      principal_minor INTEGER NOT NULL CHECK (principal_minor > 0),
+      investment_date TEXT NOT NULL,
+      expected_return_minor INTEGER CHECK (expected_return_minor >= 0),
+      expected_return_date TEXT,
+      frequency TEXT NOT NULL
+        CHECK (frequency IN ('once', 'daily', 'weekly', 'monthly', 'yearly')),
+      end_date TEXT,
+      trading_days_only INTEGER NOT NULL DEFAULT 0
+        CHECK (trading_days_only IN (0, 1)),
+      CHECK (
+        (expected_return_minor IS NULL AND expected_return_date IS NULL) OR
+        (expected_return_minor IS NOT NULL AND expected_return_date IS NOT NULL)
+      ),
+      CHECK (trading_days_only = 0 OR frequency = 'daily')
+    ) STRICT
+  ''',
+  '''
+    INSERT INTO investments_v6 (
+      id, name, principal_minor, investment_date,
+      expected_return_minor, expected_return_date, frequency, end_date,
+      trading_days_only
+    )
+    SELECT id, name, principal_minor, investment_date,
+           expected_return_minor, expected_return_date, frequency, end_date, 0
+    FROM investments
+  ''',
+  'DROP TABLE investments',
+  'ALTER TABLE investments_v6 RENAME TO investments',
+];
+
+const _version7Schema = [
+  '''
+    ALTER TABLE investments ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1
+      CHECK (is_active IN (0, 1))
+  ''',
+];
+
+const _version8Schema = [
+  '''
+    ALTER TABLE investments ADD COLUMN reserve_days INTEGER NOT NULL DEFAULT 14
+      CHECK (reserve_days IN (7, 14, 30))
+  ''',
+];
+
+const _version9Schema = [
+  '''
+    ALTER TABLE investments ADD COLUMN auto_confirm INTEGER NOT NULL DEFAULT 0
+      CHECK (auto_confirm IN (0, 1))
+  ''',
+  'ALTER TABLE investments ADD COLUMN generation_start_date TEXT',
 ];

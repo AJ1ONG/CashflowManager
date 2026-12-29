@@ -95,6 +95,33 @@ void main() {
     );
   });
 
+  test('credit card finds a statement whose payment is still pending', () {
+    final card = CreditCard(
+      id: 'card',
+      name: 'Card',
+      statementDay: 22,
+      paymentDay: 10,
+      defaultExpectedBill: const Money(1200000),
+    );
+
+    expect(
+      card.latestStatementAwaitingPayment(DateTime.utc(2026, 8, 27)),
+      DateTime.utc(2026, 8, 22),
+    );
+    expect(
+      card.paymentDateForStatement(DateTime.utc(2026, 8, 22)),
+      DateTime.utc(2026, 9, 10),
+    );
+    expect(
+      card.latestStatementAwaitingPayment(DateTime.utc(2026, 9, 10)),
+      DateTime.utc(2026, 8, 22),
+    );
+    expect(
+      card.latestStatementAwaitingPayment(DateTime.utc(2026, 9, 11)),
+      isNull,
+    );
+  });
+
   test('income distinguishes net input from gross calculation output', () {
     final netIncome = IncomeSource(
       id: 'net-salary',
@@ -161,6 +188,172 @@ void main() {
     expect(
       () => investment.recordReturn(received: const Money(1000000)),
       throwsStateError,
+    );
+  });
+
+  test('investment identifies its contribution and return cash events', () {
+    final oneTime = Investment(
+      id: 'deposit',
+      name: 'Deposit',
+      principal: const Money(3000000),
+      investmentDate: DateTime.utc(2026, 8, 17),
+      expectedReturn: const Money(3060000),
+      expectedReturnDate: DateTime.utc(2026, 10, 15),
+    );
+    final recurring = Investment(
+      id: 'index-plan',
+      name: 'Index plan',
+      principal: const Money(100000),
+      investmentDate: DateTime.utc(2026, 9, 1),
+      frequency: InvestmentFrequency.monthly,
+    );
+
+    expect(oneTime.ownsContributionEvent('deposit-principal'), isTrue);
+    expect(oneTime.ownsReturnEvent('deposit-return'), isTrue);
+    expect(oneTime.ownsReturnEvent('deposit-return-20261030'), isTrue);
+    expect(
+      recurring.ownsContributionEvent('index-plan-contribution-20260901'),
+      isTrue,
+    );
+    expect(
+      recurring.ownsCashFlowEvent('index-plan-contribution-20260901'),
+      isTrue,
+    );
+    expect(recurring.ownsCashFlowEvent('index-plan-other'), isFalse);
+    expect(oneTime.ownsCashFlowEvent('other-return'), isFalse);
+  });
+
+  test('monthly investment plan generates estimated contributions', () {
+    final investment = Investment(
+      id: 'monthly-index',
+      name: '指数基金',
+      principal: const Money(100000),
+      investmentDate: DateTime.utc(2027, 1, 31),
+      frequency: InvestmentFrequency.monthly,
+      endDate: DateTime.utc(2027, 4, 30),
+    );
+
+    final events = investment.contributionEventsThrough(
+      DateTime.utc(2027, 12, 31),
+    );
+
+    expect(events.map((event) => event.effectiveDate), [
+      DateTime.utc(2027, 1, 31),
+      DateTime.utc(2027, 2, 28),
+      DateTime.utc(2027, 3, 31),
+      DateTime.utc(2027, 4, 30),
+    ]);
+    expect(
+      events.every((event) => event.status == CashFlowStatus.estimated),
+      isTrue,
+    );
+    expect(
+      events.every((event) => event.expectedAmount == const Money(-100000)),
+      isTrue,
+    );
+    expect(events.first.name, '指数基金 定投');
+  });
+
+  test('recurring investment cannot use one shared return plan', () {
+    expect(
+      () => Investment(
+        id: 'invalid-plan',
+        name: 'Invalid',
+        principal: const Money(100000),
+        investmentDate: DateTime.utc(2026, 9, 1),
+        frequency: InvestmentFrequency.weekly,
+        expectedReturn: const Money(120000),
+        expectedReturnDate: DateTime.utc(2026, 10, 1),
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('daily investment can follow China A-share trading days', () {
+    final investment = Investment(
+      id: 'daily-index',
+      name: '每日指数基金',
+      principal: const Money(10000),
+      investmentDate: DateTime.utc(2026, 9, 24),
+      frequency: InvestmentFrequency.daily,
+      endDate: DateTime.utc(2026, 9, 29),
+      tradingDaysOnly: true,
+    );
+
+    final events = investment.contributionEventsThrough(
+      DateTime.utc(2026, 9, 30),
+    );
+
+    expect(events.map((event) => event.effectiveDate), [
+      DateTime.utc(2026, 9, 24),
+      DateTime.utc(2026, 9, 28),
+      DateTime.utc(2026, 9, 29),
+    ]);
+  });
+
+  test('trading-day filtering is only valid for daily investments', () {
+    expect(
+      () => Investment(
+        id: 'invalid-trading-plan',
+        name: 'Invalid',
+        principal: const Money(10000),
+        investmentDate: DateTime.utc(2026, 9, 1),
+        frequency: InvestmentFrequency.weekly,
+        tradingDaysOnly: true,
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('stopped recurring investment generates no new contributions', () {
+    final investment = Investment(
+      id: 'stopped-plan',
+      name: '已停止定投',
+      principal: const Money(10000),
+      investmentDate: DateTime.utc(2026, 9, 1),
+      frequency: InvestmentFrequency.daily,
+      isActive: false,
+    );
+
+    expect(
+      investment.contributionEventsThrough(DateTime.utc(2026, 9, 30)),
+      isEmpty,
+    );
+  });
+
+  test('investment reserve period only accepts supported windows', () {
+    expect(
+      () => Investment(
+        id: 'invalid-reserve',
+        name: 'Invalid',
+        principal: const Money(10000),
+        investmentDate: DateTime.utc(2026, 9, 1),
+        frequency: InvestmentFrequency.daily,
+        reserveDays: 10,
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('investment generation can start from a plan revision date', () {
+    final investment = Investment(
+      id: 'revised-plan',
+      name: '修改后定投',
+      principal: const Money(10000),
+      investmentDate: DateTime.utc(2026, 9, 1),
+      frequency: InvestmentFrequency.daily,
+      generationStartDate: DateTime.utc(2026, 9, 3),
+    );
+
+    expect(
+      investment
+          .contributionEventsThrough(DateTime.utc(2026, 9, 5))
+          .map((event) => event.effectiveDate),
+      [
+        DateTime.utc(2026, 9, 3),
+        DateTime.utc(2026, 9, 4),
+        DateTime.utc(2026, 9, 5),
+      ],
     );
   });
 }

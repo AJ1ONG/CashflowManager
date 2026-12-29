@@ -1,6 +1,10 @@
+import 'china_trading_calendar.dart';
+
 enum CashFlowStatus { estimated, confirmed, settled }
 
 enum RecurrenceFrequency { once, monthly, yearly }
+
+enum InvestmentFrequency { once, daily, weekly, monthly, yearly }
 
 enum IncomeMode { net, gross }
 
@@ -238,6 +242,20 @@ class CreditCard {
     );
   }
 
+  DateTime? latestStatementAwaitingPayment(DateTime on) {
+    final today = dateOnly(on);
+    final thisMonthStatement = clampedDate(
+      today.year,
+      today.month,
+      statementDay,
+    );
+    final latestStatement = thisMonthStatement.isAfter(today)
+        ? clampedDate(today.year, today.month - 1, statementDay)
+        : thisMonthStatement;
+    final paymentDate = paymentDateForStatement(latestStatement);
+    return paymentDate.isBefore(today) ? null : latestStatement;
+  }
+
   DateTime nextStatementDate(DateTime from) {
     final start = dateOnly(from);
     final thisMonth = clampedDate(start.year, start.month, statementDay);
@@ -290,6 +308,13 @@ class Investment {
     required this.investmentDate,
     this.expectedReturn,
     this.expectedReturnDate,
+    this.frequency = InvestmentFrequency.once,
+    this.endDate,
+    this.tradingDaysOnly = false,
+    this.isActive = true,
+    this.reserveDays = 14,
+    this.autoConfirm = false,
+    this.generationStartDate,
   }) {
     if (principal.minorUnits <= 0) {
       throw ArgumentError.value(principal, 'principal', 'must be positive');
@@ -306,6 +331,29 @@ class Investment {
         'must not be negative',
       );
     }
+    if (frequency != InvestmentFrequency.once && expectedReturn != null) {
+      throw ArgumentError('Recurring investments cannot have one return plan');
+    }
+    if (endDate != null &&
+        dateOnly(endDate!).isBefore(dateOnly(investmentDate))) {
+      throw ArgumentError.value(
+        endDate,
+        'endDate',
+        'must not precede investmentDate',
+      );
+    }
+    if (tradingDaysOnly && frequency != InvestmentFrequency.daily) {
+      throw ArgumentError(
+        'Trading-day filtering is only valid for daily investments',
+      );
+    }
+    if (!const {7, 14, 30}.contains(reserveDays)) {
+      throw ArgumentError.value(
+        reserveDays,
+        'reserveDays',
+        'must be 7, 14, or 30',
+      );
+    }
   }
 
   final String id;
@@ -314,18 +362,31 @@ class Investment {
   final DateTime investmentDate;
   final Money? expectedReturn;
   final DateTime? expectedReturnDate;
+  final InvestmentFrequency frequency;
+  final DateTime? endDate;
+  final bool tradingDaysOnly;
+  final bool isActive;
+  final int reserveDays;
+  final bool autoConfirm;
+  final DateTime? generationStartDate;
 
   bool get hasReturnPlan =>
       expectedReturn != null && expectedReturnDate != null;
 
+  bool get isRecurring => frequency != InvestmentFrequency.once;
+
+  bool ownsContributionEvent(String eventId) => isRecurring
+      ? eventId.startsWith('$id-contribution-')
+      : eventId == '$id-principal';
+
+  bool ownsReturnEvent(String eventId) =>
+      eventId == '$id-return' || eventId.startsWith('$id-return-');
+
+  bool ownsCashFlowEvent(String eventId) =>
+      ownsContributionEvent(eventId) || ownsReturnEvent(eventId);
+
   List<CashFlowEvent> get initialEvents => [
-    CashFlowEvent(
-      id: '$id-principal',
-      name: '$name principal',
-      effectiveDate: investmentDate,
-      expectedAmount: -principal,
-      actualAmount: -principal,
-    ),
+    ...contributionEventsThrough(investmentDate),
     if (hasReturnPlan)
       CashFlowEvent(
         id: '$id-return',
@@ -334,6 +395,51 @@ class Investment {
         expectedAmount: expectedReturn!,
       ),
   ];
+
+  List<CashFlowEvent> contributionEventsThrough(
+    DateTime through, {
+    ChinaTradingCalendar tradingCalendar = const ChinaTradingCalendar(),
+  }) {
+    if (isRecurring && !isActive) return const [];
+    final start = dateOnly(investmentDate);
+    final horizon = dateOnly(through);
+    final configuredEnd = endDate == null ? horizon : dateOnly(endDate!);
+    final lastDate = configuredEnd.isBefore(horizon) ? configuredEnd : horizon;
+    if (lastDate.isBefore(start)) return const [];
+
+    final dates = switch (frequency) {
+      InvestmentFrequency.once => [start],
+      InvestmentFrequency.daily => _dailyDates(start, lastDate),
+      InvestmentFrequency.weekly => _weeklyDates(start, lastDate),
+      InvestmentFrequency.monthly => _investmentMonthlyDates(start, lastDate),
+      InvestmentFrequency.yearly => _investmentYearlyDates(start, lastDate),
+    };
+    final generatedDates = tradingDaysOnly
+        ? dates.where(tradingCalendar.isTradingDay)
+        : dates;
+    final contributionDates = generationStartDate == null
+        ? generatedDates
+        : generatedDates.where(
+            (date) => !date.isBefore(dateOnly(generationStartDate!)),
+          );
+    return List.unmodifiable(
+      contributionDates.map(
+        (date) => CashFlowEvent(
+          id: frequency == InvestmentFrequency.once
+              ? '$id-principal'
+              : '$id-contribution-${_investmentDateKey(date)}',
+          name: frequency == InvestmentFrequency.once
+              ? '$name principal'
+              : '$name 定投',
+          effectiveDate: date,
+          expectedAmount: -principal,
+          actualAmount: frequency == InvestmentFrequency.once
+              ? -principal
+              : null,
+        ),
+      ),
+    );
+  }
 
   List<CashFlowEvent> recordReturn({
     required Money received,
@@ -381,6 +487,56 @@ class Investment {
       ),
     ];
   }
+}
+
+List<DateTime> _dailyDates(DateTime start, DateTime through) {
+  final dates = <DateTime>[];
+  for (
+    var date = start;
+    !date.isAfter(through);
+    date = date.add(const Duration(days: 1))
+  ) {
+    dates.add(date);
+  }
+  return dates;
+}
+
+List<DateTime> _weeklyDates(DateTime start, DateTime through) {
+  final dates = <DateTime>[];
+  for (
+    var date = start;
+    !date.isAfter(through);
+    date = date.add(const Duration(days: 7))
+  ) {
+    dates.add(date);
+  }
+  return dates;
+}
+
+List<DateTime> _investmentMonthlyDates(DateTime start, DateTime through) {
+  final dates = <DateTime>[];
+  for (var offset = 0; ; offset++) {
+    final monthIndex = start.year * 12 + start.month - 1 + offset;
+    final date = clampedDate(monthIndex ~/ 12, monthIndex % 12 + 1, start.day);
+    if (date.isAfter(through)) return dates;
+    dates.add(date);
+  }
+}
+
+List<DateTime> _investmentYearlyDates(DateTime start, DateTime through) {
+  final dates = <DateTime>[];
+  for (var year = start.year; ; year++) {
+    final date = clampedDate(year, start.month, start.day);
+    if (date.isAfter(through)) return dates;
+    dates.add(date);
+  }
+}
+
+String _investmentDateKey(DateTime value) {
+  final date = dateOnly(value);
+  return '${date.year.toString().padLeft(4, '0')}'
+      '${date.month.toString().padLeft(2, '0')}'
+      '${date.day.toString().padLeft(2, '0')}';
 }
 
 class Reminder {

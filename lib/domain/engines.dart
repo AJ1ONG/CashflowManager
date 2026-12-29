@@ -127,6 +127,117 @@ class LiquidityRequirement {
   final Money incrementalReturn;
 }
 
+class InvestmentReservePlan {
+  const InvestmentReservePlan({
+    required this.eventIdPrefix,
+    required this.reserveDays,
+  });
+
+  final String eventIdPrefix;
+  final int reserveDays;
+}
+
+class InvestmentReserveAnalysis {
+  const InvestmentReserveAnalysis({
+    required this.currentReserve,
+    required this.liquidityEvents,
+  });
+
+  final Money currentReserve;
+  final List<CashFlowEvent> liquidityEvents;
+}
+
+class InvestmentReserveEngine {
+  const InvestmentReserveEngine();
+
+  InvestmentReserveAnalysis analyze({
+    required Iterable<CashFlowEvent> events,
+    required Iterable<InvestmentReservePlan> plans,
+    required DateTime from,
+    required DateTime through,
+  }) {
+    final firstDate = dateOnly(from);
+    final lastDate = dateOnly(through);
+    if (lastDate.isBefore(firstDate)) {
+      throw ArgumentError.value(through, 'through', 'must not precede from');
+    }
+    final planList = plans.toList(growable: false);
+    for (final plan in planList) {
+      if (plan.reserveDays < 1) {
+        throw ArgumentError.value(
+          plan.reserveDays,
+          'reserveDays',
+          'must be positive',
+        );
+      }
+    }
+
+    final liquidityEvents = <CashFlowEvent>[];
+    final grouped =
+        <
+          (String, int),
+          ({InvestmentReservePlan plan, String name, int amount})
+        >{};
+    var currentReserve = 0;
+
+    for (final event in events) {
+      final date = dateOnly(event.effectiveDate);
+      final plan = _reservePlanFor(event.id, planList);
+      if (plan == null || date.isBefore(firstDate) || date.isAfter(lastDate)) {
+        liquidityEvents.add(event);
+        continue;
+      }
+
+      final bucket = date.difference(firstDate).inDays ~/ plan.reserveDays;
+      if (bucket == 0) {
+        currentReserve += max(0, -event.effectiveAmount.minorUnits);
+        liquidityEvents.add(event);
+        continue;
+      }
+
+      final key = (plan.eventIdPrefix, bucket);
+      final existing = grouped[key];
+      grouped[key] = (
+        plan: plan,
+        name: existing?.name ?? event.name,
+        amount: (existing?.amount ?? 0) + event.effectiveAmount.minorUnits,
+      );
+    }
+
+    for (final entry in grouped.entries) {
+      if (entry.value.amount == 0) continue;
+      final bucketStart = firstDate.add(
+        Duration(days: entry.key.$2 * entry.value.plan.reserveDays),
+      );
+      liquidityEvents.add(
+        CashFlowEvent(
+          id: '${entry.value.plan.eventIdPrefix}reserve-${entry.key.$2}',
+          name: '${entry.value.name}资金预留',
+          effectiveDate: bucketStart,
+          expectedAmount: Money(entry.value.amount),
+        ),
+      );
+    }
+    liquidityEvents.sort(
+      (first, second) => first.effectiveDate.compareTo(second.effectiveDate),
+    );
+    return InvestmentReserveAnalysis(
+      currentReserve: Money(currentReserve),
+      liquidityEvents: List.unmodifiable(liquidityEvents),
+    );
+  }
+}
+
+InvestmentReservePlan? _reservePlanFor(
+  String eventId,
+  List<InvestmentReservePlan> plans,
+) {
+  for (final plan in plans) {
+    if (eventId.startsWith(plan.eventIdPrefix)) return plan;
+  }
+  return null;
+}
+
 class LiquidityEngine {
   const LiquidityEngine();
 

@@ -6,6 +6,26 @@ class CashflowRepository {
 
   final AppDatabase database;
 
+  void clearAllData() => database.transaction(() {
+    for (final table in [
+      'cash_postings',
+      'reminders',
+      'cash_flow_event_revisions',
+      'cash_flow_events',
+      'cash_flow_rules',
+      'credit_cards',
+      'income_sources',
+      'investments',
+      'tax_profiles',
+      'accounts',
+    ]) {
+      database.connection.execute('DELETE FROM $table');
+    }
+    database.connection.execute(
+      "DELETE FROM sqlite_sequence WHERE name = 'cash_flow_event_revisions'",
+    );
+  });
+
   void saveAccount({
     required String id,
     required String name,
@@ -203,6 +223,12 @@ class CashflowRepository {
       )
       .toList(growable: false);
 
+  void deleteRule(String id) {
+    database.connection.execute('DELETE FROM cash_flow_rules WHERE id = ?', [
+      id,
+    ]);
+  }
+
   void saveCreditCard(CreditCard card) {
     database.connection.execute(
       '''
@@ -237,6 +263,10 @@ class CashflowRepository {
         ),
       )
       .toList(growable: false);
+
+  void deleteCreditCard(String id) {
+    database.connection.execute('DELETE FROM credit_cards WHERE id = ?', [id]);
+  }
 
   void saveIncome(IncomeSource income) {
     database.connection.execute(
@@ -286,19 +316,34 @@ class CashflowRepository {
       )
       .toList(growable: false);
 
+  void deleteIncome(String id) {
+    database.connection.execute('DELETE FROM income_sources WHERE id = ?', [
+      id,
+    ]);
+  }
+
   void saveInvestment(Investment investment) {
     database.connection.execute(
       '''
         INSERT INTO investments (
           id, name, principal_minor, investment_date,
-          expected_return_minor, expected_return_date
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          expected_return_minor, expected_return_date, frequency, end_date,
+          trading_days_only, is_active, reserve_days, auto_confirm,
+          generation_start_date
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET
           name = excluded.name,
           principal_minor = excluded.principal_minor,
           investment_date = excluded.investment_date,
           expected_return_minor = excluded.expected_return_minor,
-          expected_return_date = excluded.expected_return_date
+          expected_return_date = excluded.expected_return_date,
+          frequency = excluded.frequency,
+          end_date = excluded.end_date,
+          trading_days_only = excluded.trading_days_only,
+          is_active = excluded.is_active,
+          reserve_days = excluded.reserve_days,
+          auto_confirm = excluded.auto_confirm,
+          generation_start_date = excluded.generation_start_date
       ''',
       [
         investment.id,
@@ -309,6 +354,15 @@ class CashflowRepository {
         investment.expectedReturnDate == null
             ? null
             : _dateText(investment.expectedReturnDate!),
+        investment.frequency.name,
+        investment.endDate == null ? null : _dateText(investment.endDate!),
+        investment.tradingDaysOnly ? 1 : 0,
+        investment.isActive ? 1 : 0,
+        investment.reserveDays,
+        investment.autoConfirm ? 1 : 0,
+        investment.generationStartDate == null
+            ? null
+            : _dateText(investment.generationStartDate!),
       ],
     );
   }
@@ -323,6 +377,15 @@ class CashflowRepository {
           investmentDate: DateTime.parse(row['investment_date'] as String),
           expectedReturn: _optionalMoney(row['expected_return_minor']),
           expectedReturnDate: _optionalDate(row['expected_return_date']),
+          frequency: InvestmentFrequency.values.byName(
+            row['frequency'] as String,
+          ),
+          endDate: _optionalDate(row['end_date']),
+          tradingDaysOnly: (row['trading_days_only'] as int) == 1,
+          isActive: (row['is_active'] as int) == 1,
+          reserveDays: row['reserve_days'] as int,
+          autoConfirm: (row['auto_confirm'] as int) == 1,
+          generationStartDate: _optionalDate(row['generation_start_date']),
         ),
       )
       .toList(growable: false);
@@ -415,6 +478,13 @@ Investment _investmentFromRow(Map<String, dynamic> row) => Investment(
   investmentDate: DateTime.parse(row['investment_date'] as String),
   expectedReturn: _optionalMoney(row['expected_return_minor']),
   expectedReturnDate: _optionalDate(row['expected_return_date']),
+  frequency: InvestmentFrequency.values.byName(row['frequency'] as String),
+  endDate: _optionalDate(row['end_date']),
+  tradingDaysOnly: (row['trading_days_only'] as int) == 1,
+  isActive: (row['is_active'] as int) == 1,
+  reserveDays: row['reserve_days'] as int,
+  autoConfirm: (row['auto_confirm'] as int) == 1,
+  generationStartDate: _optionalDate(row['generation_start_date']),
 );
 
 bool _sameEvent(CashFlowEvent first, CashFlowEvent second) =>

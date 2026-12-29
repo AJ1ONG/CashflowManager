@@ -175,4 +175,48 @@ void main() {
     expect(schedule, hasLength(1));
     expect(schedule.single.cumulativeReturn, const Money(800000));
   });
+
+  test('investment reserve groups daily return needs by reserve window', () {
+    final from = DateTime.utc(2026, 8, 19);
+    final events = [
+      for (var offset = 0; offset < 14; offset++)
+        CashFlowEvent(
+          id: 'plan-contribution-$offset',
+          name: '每日定投',
+          effectiveDate: from.add(Duration(days: offset)),
+          expectedAmount: const Money(-10000),
+        ),
+    ];
+
+    final reserve = const InvestmentReserveEngine().analyze(
+      events: events,
+      plans: const [
+        InvestmentReservePlan(
+          eventIdPrefix: 'plan-contribution-',
+          reserveDays: 7,
+        ),
+      ],
+      from: from,
+      through: DateTime.utc(2026, 9, 1),
+    );
+
+    expect(reserve.currentReserve, const Money(70000));
+    expect(reserve.liquidityEvents, hasLength(8));
+    expect(
+      reserve.liquidityEvents.last.effectiveDate,
+      DateTime.utc(2026, 8, 26),
+    );
+    expect(reserve.liquidityEvents.last.effectiveAmount, const Money(-70000));
+
+    final schedule = const LiquidityEngine().requiredReturnSchedule(
+      currentCash: const Money(200000),
+      deployment: const Money(130000),
+      events: reserve.liquidityEvents,
+      from: from,
+      through: DateTime.utc(2026, 9, 1),
+    );
+    expect(schedule, hasLength(1));
+    expect(schedule.single.date, DateTime.utc(2026, 8, 26));
+    expect(schedule.single.incrementalReturn, const Money(70000));
+  });
 }

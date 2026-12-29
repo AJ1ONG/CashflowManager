@@ -97,6 +97,10 @@ void main() {
       const Money(105000),
     );
     expect(
+      CashflowRepository(upgraded).investments.single.frequency,
+      InvestmentFrequency.once,
+    );
+    expect(
       upgraded.connection.select(
         "SELECT name FROM sqlite_master WHERE name = 'cash_flow_event_revisions'",
       ),
@@ -137,6 +141,20 @@ void main() {
           expected_amount_minor INTEGER NOT NULL,
           confirmed_amount_minor INTEGER,
           actual_amount_minor INTEGER
+        ) STRICT
+      ''')
+      ..execute('''
+        CREATE TABLE investments (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          principal_minor INTEGER NOT NULL CHECK (principal_minor > 0),
+          investment_date TEXT NOT NULL,
+          expected_return_minor INTEGER CHECK (expected_return_minor >= 0),
+          expected_return_date TEXT,
+          CHECK (
+            (expected_return_minor IS NULL AND expected_return_date IS NULL) OR
+            (expected_return_minor IS NOT NULL AND expected_return_date IS NOT NULL)
+          )
         ) STRICT
       ''')
       ..execute('INSERT INTO accounts VALUES (?, ?, ?)', [
@@ -180,6 +198,56 @@ void main() {
       repository.cashPostingForEvent('adjustment')!.amount,
       const Money(-200000),
     );
+  });
+
+  test('version 5 recurring investment migrates with trading filter off', () {
+    final directory = Directory.systemTemp.createTempSync('cashflow-v5-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final path = '${directory.path}/cashflow.sqlite';
+    final oldDatabase = sqlite3.open(path)
+      ..execute('''
+        CREATE TABLE investments (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          principal_minor INTEGER NOT NULL CHECK (principal_minor > 0),
+          investment_date TEXT NOT NULL,
+          expected_return_minor INTEGER CHECK (expected_return_minor >= 0),
+          expected_return_date TEXT,
+          frequency TEXT NOT NULL DEFAULT 'once'
+            CHECK (frequency IN ('once', 'weekly', 'monthly', 'yearly')),
+          end_date TEXT,
+          CHECK (
+            (expected_return_minor IS NULL AND expected_return_date IS NULL) OR
+            (expected_return_minor IS NOT NULL AND expected_return_date IS NOT NULL)
+          )
+        ) STRICT
+      ''')
+      ..execute(
+        'INSERT INTO investments '
+        '(id, name, principal_minor, investment_date, frequency) '
+        'VALUES (?, ?, ?, ?, ?)',
+        [
+          'monthly-index',
+          '指数基金',
+          100000,
+          '2026-09-01T00:00:00.000Z',
+          'monthly',
+        ],
+      )
+      ..execute('PRAGMA user_version = 5');
+    oldDatabase.close();
+
+    final upgraded = AppDatabase.open(path);
+    addTearDown(upgraded.close);
+    final saved = CashflowRepository(upgraded).investments.single;
+
+    expect(upgraded.userVersion, AppDatabase.schemaVersion);
+    expect(saved.frequency, InvestmentFrequency.monthly);
+    expect(saved.tradingDaysOnly, isFalse);
+    expect(saved.isActive, isTrue);
+    expect(saved.reserveDays, 14);
+    expect(saved.autoConfirm, isFalse);
+    expect(saved.generationStartDate, isNull);
   });
 
   test('event changes append snapshots and identical saves do not', () {
@@ -403,5 +471,38 @@ void main() {
     expect(saved.hasReturnPlan, isFalse);
     expect(saved.expectedReturn, isNull);
     expect(saved.expectedReturnDate, isNull);
+  });
+
+  test('repository round-trips a trading-day investment plan', () {
+    final database = AppDatabase.inMemory();
+    addTearDown(database.close);
+    final repository = CashflowRepository(database);
+
+    repository.saveInvestment(
+      Investment(
+        id: 'daily-index',
+        name: '每日指数基金',
+        principal: const Money(50000),
+        investmentDate: DateTime.utc(2026, 9, 1),
+        frequency: InvestmentFrequency.daily,
+        endDate: DateTime.utc(2026, 12, 31),
+        tradingDaysOnly: true,
+        isActive: false,
+        reserveDays: 30,
+        autoConfirm: true,
+        generationStartDate: DateTime.utc(2026, 9, 15),
+      ),
+    );
+
+    final saved = repository.investments.single;
+    expect(saved.frequency, InvestmentFrequency.daily);
+    expect(saved.principal, const Money(50000));
+    expect(saved.endDate, DateTime.utc(2026, 12, 31));
+    expect(saved.isRecurring, isTrue);
+    expect(saved.tradingDaysOnly, isTrue);
+    expect(saved.isActive, isFalse);
+    expect(saved.reserveDays, 30);
+    expect(saved.autoConfirm, isTrue);
+    expect(saved.generationStartDate, DateTime.utc(2026, 9, 15));
   });
 }

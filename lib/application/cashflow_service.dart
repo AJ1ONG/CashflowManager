@@ -7,12 +7,16 @@ class CashflowAnalysis {
     required this.currentCash,
     required this.forecast,
     required this.deployableCapital,
+    required this.investmentReserve,
+    required this.temporaryDeployableCapital,
     required this.requiredReturnSchedule,
   });
 
   final Money currentCash;
   final CashFlowForecast forecast;
   final Money deployableCapital;
+  final Money investmentReserve;
+  final Money temporaryDeployableCapital;
   final List<LiquidityRequirement> requiredReturnSchedule;
 }
 
@@ -35,6 +39,38 @@ class CashflowService {
 
   List<CashFlowEventRevision> revisionsForEvent(String eventId) =>
       repository.revisionsForEvent(eventId);
+
+  CashFlowEvent? eventById(String eventId) => repository.eventById(eventId);
+
+  bool isCreditCardEvent(String eventId) => repository
+      .revisionsForEvent(eventId)
+      .any((revision) => revision.action.startsWith('credit_card_'));
+
+  bool isInvestmentContributionEvent(String eventId) => repository.investments
+      .any((investment) => investment.ownsContributionEvent(eventId));
+
+  bool isInvestmentEvent(String eventId) => repository.investments.any(
+    (investment) => investment.ownsCashFlowEvent(eventId),
+  );
+
+  List<Reminder> dueReminders(DateTime asOf) =>
+      repository.database.transaction(() {
+        final eventsById = {
+          for (final event in repository.events) event.id: event,
+        };
+        for (final reminder in repository.reminders) {
+          final event = eventsById[reminder.relatedId];
+          if (event == null || event.status == CashFlowStatus.settled) {
+            repository.deleteReminder(reminder.id);
+          }
+        }
+        final today = dateOnly(asOf);
+        return repository.reminders
+            .where((reminder) => !reminder.dueDate.isAfter(today))
+            .toList(growable: false);
+      });
+
+  void clearAllData() => repository.clearAllData();
 
   bool isEventPosted(String eventId) =>
       repository.cashPostingForEvent(eventId) != null;
@@ -125,6 +161,18 @@ class CashflowService {
     return generated;
   });
 
+  void deleteIncome(String incomeId, {required DateTime from}) =>
+      repository.database.transaction(() {
+        final exists = repository.incomeSources.any(
+          (income) => income.id == incomeId,
+        );
+        if (!exists) throw StateError('Income source not found: $incomeId');
+        _deleteFutureEstimatedEvents('$incomeId-', dateOnly(from));
+        repository
+          ..deleteRule(incomeId)
+          ..deleteIncome(incomeId);
+      });
+
   CashFlowEvent scheduleCreditCardStatement(
     CreditCard card,
     DateTime statementDate,
@@ -144,8 +192,33 @@ class CashflowService {
     return event;
   });
 
-  CashFlowEvent addCreditCard(CreditCard card, {required DateTime from}) =>
-      scheduleCreditCardStatement(card, card.nextStatementDate(from));
+  CashFlowEvent addCreditCard(
+    CreditCard card, {
+    required DateTime from,
+    Money? currentBillAmount,
+    bool? currentBillPaid,
+  }) => repository.database.transaction(() {
+    if ((currentBillAmount == null) != (currentBillPaid == null)) {
+      throw ArgumentError(
+        'currentBillAmount and currentBillPaid must be provided together',
+      );
+    }
+    final currentStatement = card.latestStatementAwaitingPayment(from);
+    if (currentStatement == null && currentBillAmount != null) {
+      throw ArgumentError('There is no current statement awaiting payment');
+    }
+
+    final event = scheduleCreditCardStatement(
+      card,
+      currentStatement ?? card.nextStatementDate(from),
+    );
+    if (currentBillAmount == null) return event;
+
+    final confirmed = confirmCreditCardBill(event.id, currentBillAmount);
+    return currentBillPaid!
+        ? settleCreditCardPayment(event.id, currentBillAmount)
+        : confirmed;
+  });
 
   List<CashFlowEvent> ensureCreditCardForecast({
     required DateTime from,
@@ -159,7 +232,9 @@ class CashflowService {
 
     final scheduled = <CashFlowEvent>[];
     for (final card in repository.creditCards) {
-      var statementDate = card.nextStatementDate(firstDate);
+      var statementDate =
+          card.latestStatementAwaitingPayment(firstDate) ??
+          card.nextStatementDate(firstDate);
       while (true) {
         final estimate = card.expectedPaymentForStatement(statementDate);
         if (estimate.effectiveDate.isAfter(lastDate)) break;
@@ -201,6 +276,30 @@ class CashflowService {
           card,
           card.nextStatementDate(firstDate),
         );
+      });
+
+  void deleteCreditCard(String cardId, {required DateTime from}) =>
+      repository.database.transaction(() {
+        final exists = repository.creditCards.any((card) => card.id == cardId);
+        if (!exists) throw StateError('Credit card not found: $cardId');
+        final firstDate = dateOnly(from);
+        final unissuedEventIds = repository.reminders
+            .where(
+              (reminder) =>
+                  reminder.relatedId.startsWith('$cardId-') &&
+                  reminder.dueDate.isAfter(firstDate),
+            )
+            .map((reminder) => reminder.relatedId)
+            .toSet();
+        for (final event in repository.events.where(
+          (event) =>
+              unissuedEventIds.contains(event.id) &&
+              event.status == CashFlowStatus.estimated,
+        )) {
+          _deleteEventReminders(event.id);
+          repository.deleteEvent(event.id);
+        }
+        repository.deleteCreditCard(cardId);
       });
 
   CashFlowEvent confirmCreditCardBill(String eventId, Money billAmount) =>
@@ -253,16 +352,21 @@ class CashflowService {
     return updated;
   });
 
-  CashFlowEvent confirmEvent(String eventId, Money amount) =>
-      repository.database.transaction(() {
-        final updated = _updateEvent(
-          eventId,
-          action: 'confirmed',
-          update: (event) => event.confirm(amount),
-        );
-        _saveEventReminder(updated);
-        return updated;
-      });
+  CashFlowEvent confirmEvent(String eventId, Money amount) {
+    if (isInvestmentContributionEvent(eventId)) {
+      final investedAmount = amount.minorUnits < 0 ? -amount : amount;
+      return completeInvestmentContribution(eventId, investedAmount);
+    }
+    return repository.database.transaction(() {
+      final updated = _updateEvent(
+        eventId,
+        action: 'confirmed',
+        update: (event) => event.confirm(amount),
+      );
+      _saveEventReminder(updated);
+      return updated;
+    });
+  }
 
   CashFlowEvent settleEvent(String eventId, Money amount) =>
       repository.database.transaction(() {
@@ -275,6 +379,31 @@ class CashflowService {
         _deleteEventReminders(eventId);
         return updated;
       });
+
+  CashFlowEvent completeInvestmentContribution(
+    String eventId,
+    Money investedAmount,
+  ) => repository.database.transaction(() {
+    if (!isInvestmentContributionEvent(eventId)) {
+      throw StateError('Event is not an investment contribution');
+    }
+    final current = _event(eventId);
+    if (current.status == CashFlowStatus.settled) {
+      throw StateError('Investment contribution is already completed');
+    }
+    final updated = current.settle(
+      -_nonNegative(investedAmount, 'investedAmount'),
+    );
+    repository.saveEvent(
+      updated,
+      action: current.status == CashFlowStatus.confirmed
+          ? 'investment_legacy_confirmation_completed'
+          : 'investment_contribution_completed',
+    );
+    _syncCashPosting(updated);
+    _deleteEventReminders(eventId);
+    return updated;
+  });
 
   CashFlowEvent editEvent(
     String eventId, {
@@ -307,33 +436,220 @@ class CashflowService {
   CashFlowEvent revertEventStatus(String eventId) =>
       repository.database.transaction(() {
         final current = _event(eventId);
-        final reverted = current.revertStatus();
+        final reverted =
+            isInvestmentContributionEvent(eventId) &&
+                current.status == CashFlowStatus.settled
+            ? CashFlowEvent(
+                id: current.id,
+                name: current.name,
+                effectiveDate: current.effectiveDate,
+                expectedAmount: current.expectedAmount,
+              )
+            : current.revertStatus();
         repository.saveEvent(reverted, action: 'status_reverted');
         _syncCashPosting(reverted);
         _saveEventReminder(reverted);
         return reverted;
       });
 
-  List<CashFlowEvent> createInvestment(Investment investment) =>
+  List<CashFlowEvent> createInvestment(
+    Investment investment, {
+    DateTime? through,
+    DateTime? asOf,
+  }) => repository.database.transaction(() {
+    final existing = repository.investmentById(investment.id);
+    final saved = existing ?? investment;
+    if (existing == null) {
+      repository.saveInvestment(investment);
+    }
+    final events = saved.isRecurring
+        ? saved.contributionEventsThrough(through ?? saved.investmentDate)
+        : saved.initialEvents;
+    for (final event in events) {
+      if (repository.eventById(event.id) == null) {
+        final stored = _autoCompletedContribution(saved, event, asOf);
+        repository.saveEvent(
+          stored,
+          action: saved.isRecurring && stored.status == CashFlowStatus.settled
+              ? 'investment_plan_auto_completed'
+              : saved.isRecurring
+              ? 'investment_plan_generated'
+              : 'investment_created',
+        );
+        _syncCashPosting(stored);
+        if (saved.isRecurring) _saveEventReminder(stored);
+      }
+    }
+    if (saved.hasReturnPlan) {
+      _saveInvestmentReminder(saved, events.last.id);
+    }
+    return events
+        .map((event) => repository.eventById(event.id)!)
+        .toList(growable: false);
+  });
+
+  List<CashFlowEvent> ensureInvestmentForecast({
+    required DateTime through,
+    DateTime? asOf,
+  }) => repository.database.transaction(() {
+    final generated = <CashFlowEvent>[];
+    for (final investment in repository.investments.where(
+      (investment) => investment.isRecurring && investment.isActive,
+    )) {
+      final events = investment.contributionEventsThrough(through);
+      for (final event in events) {
+        var stored = repository.eventById(event.id);
+        if (stored == null) {
+          repository.saveEvent(event, action: 'investment_plan_generated');
+          _saveEventReminder(event);
+          stored = event;
+        }
+        final completed = _autoCompletedContribution(investment, stored, asOf);
+        if (completed.status != stored.status) {
+          repository.saveEvent(
+            completed,
+            action: 'investment_plan_auto_completed',
+          );
+          _syncCashPosting(completed);
+          _saveEventReminder(completed);
+          stored = completed;
+        }
+        generated.add(stored);
+      }
+    }
+    return List.unmodifiable(generated);
+  });
+
+  List<CashFlowEvent> updateInvestmentPlan(
+    Investment investment, {
+    required DateTime from,
+    required DateTime through,
+    DateTime? asOf,
+  }) => repository.database.transaction(() {
+    final current = _investment(investment.id);
+    if (!current.isRecurring ||
+        !current.isActive ||
+        !investment.isRecurring ||
+        !investment.isActive) {
+      throw StateError('Only recurring investment plans can be updated');
+    }
+
+    final firstDate = dateOnly(from);
+    final correctionThrough = dateOnly(asOf ?? from);
+    final amountChanged = current.principal != investment.principal;
+    final updatedPlan = Investment(
+      id: investment.id,
+      name: investment.name,
+      principal: investment.principal,
+      investmentDate: investment.investmentDate,
+      frequency: investment.frequency,
+      endDate: investment.endDate,
+      tradingDaysOnly: investment.tradingDaysOnly,
+      isActive: investment.isActive,
+      reserveDays: investment.reserveDays,
+      autoConfirm: investment.autoConfirm,
+      generationStartDate: firstDate,
+    );
+    final generated = updatedPlan
+        .contributionEventsThrough(through)
+        .where((event) => !event.effectiveDate.isBefore(firstDate))
+        .toList(growable: false);
+    final desiredById = {for (final event in generated) event.id: event};
+    final existing = repository.events
+        .where(
+          (event) =>
+              event.id.startsWith('${investment.id}-contribution-') &&
+              !event.effectiveDate.isBefore(firstDate),
+        )
+        .toList(growable: false);
+
+    for (final event in existing) {
+      final desired = desiredById[event.id];
+      if (desired == null) {
+        if (event.status == CashFlowStatus.estimated) {
+          _deleteEventReminders(event.id);
+          repository.deleteEvent(event.id);
+        }
+        continue;
+      }
+      if (event.status == CashFlowStatus.estimated) {
+        final replacement = _autoCompletedContribution(
+          updatedPlan,
+          desired,
+          correctionThrough,
+        );
+        repository.saveEvent(
+          replacement,
+          action: replacement.status == CashFlowStatus.settled
+              ? 'investment_plan_auto_completed'
+              : 'investment_plan_updated',
+        );
+        _syncCashPosting(replacement);
+        _saveEventReminder(replacement);
+      } else if (amountChanged &&
+          !event.effectiveDate.isAfter(correctionThrough)) {
+        final corrected = event.reviseCurrent(
+          name: event.name,
+          effectiveDate: event.effectiveDate,
+          amount: desired.expectedAmount,
+        );
+        repository.saveEvent(
+          corrected,
+          action: 'investment_plan_amount_corrected',
+        );
+        _syncCashPosting(corrected);
+        _saveEventReminder(corrected);
+      }
+    }
+    repository.saveInvestment(updatedPlan);
+    for (final event in generated) {
+      if (repository.eventById(event.id) == null) {
+        final stored = _autoCompletedContribution(
+          updatedPlan,
+          event,
+          correctionThrough,
+        );
+        repository.saveEvent(
+          stored,
+          action: stored.status == CashFlowStatus.settled
+              ? 'investment_plan_auto_completed'
+              : 'investment_plan_updated',
+        );
+        _syncCashPosting(stored);
+        _saveEventReminder(stored);
+      }
+    }
+    return generated
+        .map((event) => repository.eventById(event.id)!)
+        .toList(growable: false);
+  });
+
+  void stopInvestmentPlan(String investmentId, {required DateTime from}) =>
       repository.database.transaction(() {
-        final existing = repository.investmentById(investment.id);
-        final saved = existing ?? investment;
-        if (existing == null) {
-          repository.saveInvestment(investment);
+        final current = _investment(investmentId);
+        if (!current.isRecurring || !current.isActive) {
+          throw StateError('Only active recurring investment plans can stop');
         }
-        final events = saved.initialEvents;
-        for (final event in events) {
-          if (repository.eventById(event.id) == null) {
-            repository.saveEvent(event, action: 'investment_created');
-            _syncCashPosting(event);
-          }
-        }
-        if (saved.hasReturnPlan) {
-          _saveInvestmentReminder(saved, events.last.id);
-        }
-        return events
-            .map((event) => repository.eventById(event.id)!)
-            .toList(growable: false);
+
+        _deleteFutureEstimatedEvents(
+          '${current.id}-contribution-',
+          dateOnly(from),
+        );
+        repository.saveInvestment(
+          Investment(
+            id: current.id,
+            name: current.name,
+            principal: current.principal,
+            investmentDate: current.investmentDate,
+            frequency: current.frequency,
+            endDate: current.endDate,
+            tradingDaysOnly: current.tradingDaysOnly,
+            isActive: false,
+            reserveDays: current.reserveDays,
+            autoConfirm: current.autoConfirm,
+            generationStartDate: current.generationStartDate,
+          ),
+        );
       });
 
   CashFlowEvent updateInvestmentReturn({
@@ -343,6 +659,9 @@ class CashflowService {
   }) => repository.database.transaction(() {
     _nonNegative(expectedAmount, 'expectedAmount');
     final current = _investment(investmentId);
+    if (current.isRecurring) {
+      throw StateError('Recurring investments do not have one return plan');
+    }
     final returnEvent = repository.eventById('$investmentId-return');
     if (returnEvent?.status == CashFlowStatus.settled) {
       throw StateError('Settled investment returns cannot be changed');
@@ -354,6 +673,12 @@ class CashflowService {
       investmentDate: current.investmentDate,
       expectedReturn: expectedAmount,
       expectedReturnDate: expectedDate,
+      frequency: current.frequency,
+      endDate: current.endDate,
+      tradingDaysOnly: current.tradingDaysOnly,
+      reserveDays: current.reserveDays,
+      autoConfirm: current.autoConfirm,
+      generationStartDate: current.generationStartDate,
     );
     repository.saveInvestment(updated);
     final event = CashFlowEvent(
@@ -416,7 +741,7 @@ class CashflowService {
     repository.updateAccountBalance(accountId, actualBalance);
     final event = CashFlowEvent(
       id: adjustmentId,
-      name: 'Balance adjustment',
+      name: '现金余额调整',
       effectiveDate: at,
       expectedAmount: difference,
       actualAmount: difference,
@@ -437,13 +762,81 @@ class CashflowService {
     Money deployment = Money.zero,
   }) {
     ensureCreditCardForecast(from: from, through: through);
+    ensureInvestmentForecast(through: through, asOf: from);
     final currentCash = repository.totalCash;
     final futureEvents = repository.events.where(
       (event) => event.status != CashFlowStatus.settled,
     );
-    final forecast = const CashFlowEngine().forecast(
+    return _buildAnalysis(
       currentCash: currentCash,
       events: futureEvents,
+      from: from,
+      through: through,
+      minimumCashFloor: minimumCashFloor,
+      deployment: deployment,
+    );
+  }
+
+  CashflowAnalysis analyzeRemainingFromBalance({
+    required Money balance,
+    required DateTime from,
+    required DateTime through,
+    Money minimumCashFloor = Money.zero,
+    Money? deployment,
+  }) {
+    ensureInvestmentForecast(through: through);
+    final firstDate = dateOnly(from);
+    final futureEvents = repository.events.where(
+      (event) =>
+          event.status != CashFlowStatus.settled &&
+          event.effectiveDate.isAfter(firstDate),
+    );
+    return _buildAnalysis(
+      currentCash: balance,
+      events: futureEvents,
+      from: firstDate,
+      through: through,
+      minimumCashFloor: minimumCashFloor,
+      deployment: deployment ?? (balance.minorUnits < 0 ? Money.zero : balance),
+    );
+  }
+
+  CashflowAnalysis _buildAnalysis({
+    required Money currentCash,
+    required Iterable<CashFlowEvent> events,
+    required DateTime from,
+    required DateTime through,
+    required Money minimumCashFloor,
+    required Money deployment,
+  }) {
+    final eventList = events.toList(growable: false);
+    final reserveAnalysis = const InvestmentReserveEngine().analyze(
+      events: eventList,
+      plans: repository.investments
+          .where((investment) => investment.isRecurring && investment.isActive)
+          .map(
+            (investment) => InvestmentReservePlan(
+              eventIdPrefix: '${investment.id}-contribution-',
+              reserveDays: investment.reserveDays,
+            ),
+          ),
+      from: from,
+      through: through,
+    );
+    final availableAfterReserve =
+        currentCash.minorUnits -
+        minimumCashFloor.minorUnits -
+        reserveAnalysis.currentReserve.minorUnits;
+    final temporaryDeployableCapital = Money(
+      availableAfterReserve < 0 ? 0 : availableAfterReserve,
+    );
+    final effectiveDeployment =
+        deployment.minorUnits > temporaryDeployableCapital.minorUnits
+        ? temporaryDeployableCapital
+        : deployment;
+    final forecast = const CashFlowEngine().forecast(
+      currentCash: currentCash,
+      events: eventList,
       from: from,
       through: through,
     );
@@ -452,15 +845,17 @@ class CashflowService {
       forecast: forecast,
       deployableCapital: const LiquidityEngine().deployableCapital(
         currentCash: currentCash,
-        events: futureEvents,
+        events: eventList,
         from: from,
         through: through,
         minimumCashFloor: minimumCashFloor,
       ),
+      investmentReserve: reserveAnalysis.currentReserve,
+      temporaryDeployableCapital: temporaryDeployableCapital,
       requiredReturnSchedule: const LiquidityEngine().requiredReturnSchedule(
         currentCash: currentCash,
-        deployment: deployment,
-        events: futureEvents,
+        deployment: effectiveDeployment,
+        events: reserveAnalysis.liquidityEvents,
         from: from,
         through: through,
         minimumCashFloor: minimumCashFloor,
@@ -492,6 +887,20 @@ class CashflowService {
     final investment = repository.investmentById(id);
     if (investment == null) throw StateError('Investment not found: $id');
     return investment;
+  }
+
+  CashFlowEvent _autoCompletedContribution(
+    Investment investment,
+    CashFlowEvent event,
+    DateTime? asOf,
+  ) {
+    if (!investment.autoConfirm ||
+        asOf == null ||
+        event.status != CashFlowStatus.estimated ||
+        event.effectiveDate.isAfter(dateOnly(asOf))) {
+      return event;
+    }
+    return event.settle(event.expectedAmount);
   }
 
   void _saveInvestmentReminder(Investment investment, String eventId) {
